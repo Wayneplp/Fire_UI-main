@@ -352,6 +352,18 @@ function bootApp() {
 					const result = await sendHostControl(command);
 					if (result.status === 'success') {
 						isAutoMode.value = !isAutoMode.value;
+                    
+						// 立刻刷新右侧历史（不等下一秒轮询）
+						const hid = selectedHost.value;
+						try {
+							const fresh = await api.get_history(hid, 50);
+							const localList = historyCache.value[hid] || [];
+							const merged = Merge_History(localList, fresh, 200);
+							historyCache.value[hid] = merged;
+							currentHostHistory.value = Normalize_History_ForUi(merged);
+						} catch (e) {
+							console.warn("刷新历史失败:", e);
+						}
 					}
 				};
 
@@ -360,6 +372,16 @@ function bootApp() {
 					const result = await sendHostControl(command, index, 0);
 					if (result.status === 'success') {
 						fireExtinguisherStatus.value[index] = turnOn;
+						const hid = selectedHost.value;
+						try {
+							const fresh = await api.get_history(hid, 50);
+							const localList = historyCache.value[hid] || [];
+							const merged = Merge_History(localList, fresh, 200);
+							historyCache.value[hid] = merged;
+							currentHostHistory.value = Normalize_History_ForUi(merged);
+						} catch (e) {
+							console.warn("刷新历史失败:", e);
+						}
 					}
 				};
 

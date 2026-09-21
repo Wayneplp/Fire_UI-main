@@ -738,19 +738,25 @@ class Can_Api():
             detector['hydrogen'] = f'{detector["hydrogenValue"]*10}ppm'         
                                                  
         currentHostFaults = self.getFaults(detectors)
-        # 追加：从历史记录里把“手动报警”同步到中间栏
-        hist = self.data_storage.get_history(hid, limit=50)
-        if any((r.get("level") == "warning") and ("手动报警" in r.get("message", "")) for r in hist):
-            currentHostFaults.insert(0, {
-                "name": "主机",
-                "description": "手动报警触发"
-            }) 
-        # 新增：把历史里的故障、报警同步到中间栏
-        for r in hist:
-            if r.get("level") == "fault":
-                currentHostFaults.append({"name": "故障", "description": r.get("message", "")})
-            elif r.get("level") == "warning" and "手动报警" not in r.get("message", ""):
-                currentHostFaults.append({"name": "警报", "description": r.get("message", "")})  
+        # # 追加：从历史记录里把“手动报警”同步到中间栏
+        # hist = self.data_storage.get_history(hid, limit=50)
+        # if any((r.get("level") == "warning") and ("手动报警" in r.get("message", "")) for r in hist):
+        #     currentHostFaults.insert(0, {
+        #         "name": "主机",
+        #         "description": "手动报警触发"
+        #     }) 
+        # # 新增：把历史里的故障、报警同步到中间栏
+        # for r in hist:
+        #     if r.get("level") == "fault":
+        #         currentHostFaults.append({"name": "故障", "description": r.get("message", "")})
+        #     elif r.get("level") == "warning" and "手动报警" not in r.get("message", ""):
+        #         currentHostFaults.append({"name": "警报", "description": r.get("message", "")})  
+        # 中间栏：用当前故障表（实时），不用历史全量
+        main_board = self.data_storage.main_boards.get(hid)
+        if main_board is not None:
+            active_faults = main_board.get("active_faults", {})
+            for item in active_faults.values():
+                currentHostFaults.append(item)
 
         # 顶部总数
         selectedHostInfo["problemCount"] = len(currentHostFaults)
@@ -830,6 +836,35 @@ class Can_Api():
                     "status": "error",
                     "message": result.get("message", "发送 CAN 控制命令失败"),
                 }
+            # 网页控制成功后，按需写入右侧历史
+            cmd = str(command).lower()
+            need_history = cmd in ("auto", "manual", "fire_on", "fire_off")
+            if need_history:
+                if hostid not in self.data_storage.main_boards:
+                    self.data_storage.main_boards[hostid] = {
+                        'board': MainBoard(),
+                        'subboards': {},
+                        'detectors': {},
+                        'history': History_data(),
+                        'active_faults': {},
+                    }
+                hist = self.data_storage.main_boards[hostid]['history']
+                if cmd in ("auto", "manual"):
+                    # type=3, p0=0x02, p1=0x06；id=1→自动，id=0→手动
+                    event_id = 0x01 if cmd == "auto" else 0x00
+                    payload = [0x02, 0x06, event_id, 3, 0, 0, 0, 0]
+                    hist.update_from_data(payload)
+                elif cmd in ("fire_on", "fire_off"):
+                    # type=3, p0=0x03；id=1/2→灭火器编号；p1=1开启/0关闭
+                    fire_id = (int(param1) & 0xFF) + 1
+                    if fire_id not in (1, 2):
+                        fire_id = 1
+                    p1 = 0x01 if cmd == "fire_on" else 0x00
+                    payload = [0x03, p1, fire_id, 3, 0, 0, 0, 0]
+                    hist.update_from_data(payload)
+                self.data_storage.mark_history_dirty()
+                self.data_storage.flush_history_to_file(self.history_file, min_interval_sec=0)
+
             return {"status": "success"}
         except Exception as e:
             logging.error(f"主机控制失败: {e}")

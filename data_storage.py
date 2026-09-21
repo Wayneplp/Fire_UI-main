@@ -293,12 +293,12 @@ class History_data:
                         return ("info", "手动模式")
                     return ("info", f"模式切换（id=0x{event_id:02X}）")
                 return ("info", "用户点击未知按钮操作")
-            # data0 == 3：灭火器启动/停止
+            # data0 == 3：灭火器开启/关闭；id=1/2 表示灭火器1/2
             if param0 == 0x03:
                 if param1 == 0x01:
-                    return ("info", "灭火器启动")
+                    return ("info", "灭火器开启")
                 if param1 == 0x00:
-                    return ("info", "灭火器停止")
+                    return ("info", "灭火器关闭")
                 return ("info", f"灭火器控制（p1=0x{param1:02X}）")
             # data0 == 4：分区输出开关（ID=分区号，data1=输出动作码）
             if param0 == 0x04:
@@ -446,6 +446,7 @@ class DataStorage:
                 'subboards': {},    # 改为字典，用子板ID作为键
                 'detectors': {},    # 改为字典，用探测器ID作为键 
                 'history' : History_data(),     # 加入历史数据列表
+                'active_faults': {},   # 当前故障、警报
             }
 
         # 根据帧类型更新相应数据
@@ -457,16 +458,77 @@ class DataStorage:
             if sub_board_id not in self.main_boards[main_board_id]['subboards']:
                 self.main_boards[main_board_id]['subboards'][sub_board_id] = SubBoard()
             self.main_boards[main_board_id]['subboards'][sub_board_id].update_from_data(frame_type, data)
+            # 探测器离线报故障，连线删除报错
+            active_faults = self.main_boards[main_board_id].setdefault('active_faults', {})
+            offline_key = "controller_" + str(sub_board_id)
+            if offline_key in active_faults:
+                del active_faults[offline_key]
             
         elif frame_type in [0x03, 0x04, 0x05]:  # 探测器数据
             # 如果探测器不存在，创建新的探测器
             if sub_board_id not in self.main_boards[main_board_id]['detectors']:
                 self.main_boards[main_board_id]['detectors'][sub_board_id] = Detector()
             self.main_boards[main_board_id]['detectors'][sub_board_id].update_from_data(frame_type, data)
+            # 探测器离线报故障，连线删除报错
+            active_faults = self.main_boards[main_board_id].setdefault('active_faults', {})
+            offline_key = "detector_" + str(sub_board_id)
+            if offline_key in active_faults:
+                del active_faults[offline_key]
         elif frame_type == 0x10:
             self.main_boards[main_board_id]['history'].update_from_data(data)
             self.mark_history_dirty()
             self.flush_history_to_file()   # 默认 1 秒限速写一次
+            ##########################
+            # 同步「当前故障」给中间栏用
+            active_faults = self.main_boards[main_board_id].setdefault('active_faults', {})
+            param0 = int(data[0])
+            param1 = int(data[1])
+            event_id = int(data[2])
+            event_type = int(data[3])
+            level, message = self.main_boards[main_board_id]['history']._decode_message(event_type, event_id, param0, param1)
+            if not message or message == "Null":
+                pass
+            elif "复位" in message:
+                # 复位：中间栏全部清空
+                active_faults.clear()
+            elif "恢复主电" in message:
+                # 电源恢复：去掉电源类当前故障
+                if "power" in active_faults:
+                    del active_faults["power"]
+            elif level == "fault" or level == "warning":
+                # 发生故障、报警：写入当前表（同一种只保留一条）
+                if "手动报警" in message:
+                    fault_key = "manual"
+                    fault_name = "主机"
+                    fault_desc = "手动报警触发"
+                elif "备电" in message or "主电" in message or event_id == 41:
+                    fault_key = "power"
+                    fault_name = "故障"
+                    fault_desc = message
+                elif "控制器" in message and "离线" in message:
+                    fault_key = "controller_" + str(event_id)
+                    fault_name = "故障"
+                    fault_desc = message
+                elif "探测器" in message and "离线" in message:
+                    fault_key = "detector_" + str(event_id)
+                    fault_name = "故障"
+                    fault_desc = message
+                elif "CAN1" in message:
+                    fault_key = "can1"
+                    fault_name = "故障"
+                    fault_desc = message
+                elif "CAN2" in message:
+                    fault_key = "can2"
+                    fault_name = "故障"
+                    fault_desc = message
+                else:
+                    fault_key = message
+                    fault_name = "故障" if level == "fault" else "警报"
+                    fault_desc = message
+                active_faults[fault_key] = {
+                    "name": fault_name,
+                    "description": fault_desc,
+                }
         # 在更新完数据后打印所有主板信息
         '''
         print("\n=== 所有主板数据 ===")
@@ -594,6 +656,23 @@ class DataStorage:
                     status_list.append(status)
                     
         return status_list
+    
+    # 故障/警报计数
+    def count_from_active_faults(self, main_board_id):
+        """从 active_faults 统计故障数、预警/报警数"""
+        main_board = self.main_boards.get(main_board_id)
+        if not main_board:
+            return 0, 0
+        fault_count = 0
+        alert_count = 0
+        active_faults = main_board.get("active_faults") or {}
+        for item in active_faults.values():
+            name = item.get("name", "")
+            if name == "故障":
+                fault_count += 1
+            elif name == "警报" or name == "主机":
+                alert_count += 1
+        return fault_count, alert_count
 
     def get_all_mainboard_status(self, main_board_id=None):
         """获取主板状态"""
@@ -604,19 +683,36 @@ class DataStorage:
             if main_board_id in self.main_boards:
                 board = self.main_boards[main_board_id]['board']
                 is_online = self.is_board_online(board)
+                # status = {
+                #     'hostname': f'主机{main_board_id}',
+                #     'zhujiid': main_board_id,
+                #     'sensorCount': board.detector_online_count,
+                #     'faultCount': board.fault_count,
+                #     'alertCount': board.alarm_count,
+                #     'alertLevel': board.max_alarm_level,
+                #     'inputs': board.inputs,
+                #     'outputs': board.outputs,
+                #     'outputs_lock': board.outputs_lock,
+                #     'status': '离线' if not is_online else (
+                #         '火警' if board.max_alarm_level >= 3 else
+                #         '异常' if board.fault_count > 0 else
+                #         '正常'
+                #     )
+                # }
+                fault_count, alert_count = self.count_from_active_faults(main_board_id)
                 status = {
                     'hostname': f'主机{main_board_id}',
                     'zhujiid': main_board_id,
                     'sensorCount': board.detector_online_count,
-                    'faultCount': board.fault_count,
-                    'alertCount': board.alarm_count,
+                    'faultCount': fault_count,
+                    'alertCount': alert_count,
                     'alertLevel': board.max_alarm_level,
                     'inputs': board.inputs,
                     'outputs': board.outputs,
                     'outputs_lock': board.outputs_lock,
                     'status': '离线' if not is_online else (
                         '火警' if board.max_alarm_level >= 3 else
-                        '异常' if board.fault_count > 0 else
+                        '异常' if (fault_count > 0 or alert_count > 0) else
                         '正常'
                     )
                 }
@@ -642,19 +738,36 @@ class DataStorage:
                 if board_id in self.main_boards:
                     board = self.main_boards[board_id]['board']
                     is_online = self.is_board_online(board)
+                    # status = {
+                    #     'hostname': f'主机{board_id}',
+                    #     'zhujiid': board_id,
+                    #     'sensorCount': board.detector_online_count,
+                    #     'faultCount': board.fault_count,
+                    #     'alertCount': board.alarm_count,
+                    #     'alertLevel': board.max_alarm_level,
+                    #     'inputs': board.inputs,
+                    #     'outputs': board.outputs,
+                    #     'outputs_lock': board.outputs_lock,
+                    #     'status': '离线' if not is_online else (
+                    #         '火警' if board.max_alarm_level >= 3 else
+                    #         '异常' if board.fault_count > 0 else
+                    #         '正常'
+                    #     )
+                    # }
+                    fault_count, alert_count = self.count_from_active_faults(board_id)
                     status = {
                         'hostname': f'主机{board_id}',
                         'zhujiid': board_id,
                         'sensorCount': board.detector_online_count,
-                        'faultCount': board.fault_count,
-                        'alertCount': board.alarm_count,
+                        'faultCount': fault_count,
+                        'alertCount': alert_count,
                         'alertLevel': board.max_alarm_level,
                         'inputs': board.inputs,
                         'outputs': board.outputs,
                         'outputs_lock': board.outputs_lock,
                         'status': '离线' if not is_online else (
                             '火警' if board.max_alarm_level >= 3 else
-                            '异常' if board.fault_count > 0 else
+                            '异常' if (fault_count > 0 or alert_count > 0) else
                             '正常'
                         )
                     }
@@ -729,6 +842,7 @@ class DataStorage:
                         'subboards': {},
                         'detectors': {},
                         'history': History_data(),
+                        'active_faults': {},   # 当前故障、警报
                     }
 
                 # 直接恢复 records

@@ -6,15 +6,21 @@ from pathlib import Path
 import sys
 
 conda_bin = Path(sys.prefix) / 'Library' / 'bin'
+conda_dlls = Path(sys.prefix) / 'DLLs'
+
+binaries = [('.\\PCANBasic.dll', '.')]
+# 新版 conda 可能是 ffi-8.dll，旧版是 ffi.dll；有哪个打哪个
+for name in ('ffi-8.dll', 'ffi.dll', 'sqlite3.dll'):
+    for folder in (conda_bin, conda_dlls):
+        p = folder / name
+        if p.exists():
+            binaries.append((str(p), '.'))
+            break
 
 a = Analysis(
     ['can_init.py'],
     pathex=[],
-    binaries=[
-        ('.\\PCANBasic.dll', '.'),
-        (str(conda_bin / 'ffi.dll'), '.'),
-        (str(conda_bin / 'sqlite3.dll'), '.'),
-    ],
+    binaries=binaries,
     datas=[('base/www', 'base/www')],
     hiddenimports=[
         'can',
