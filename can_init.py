@@ -190,9 +190,25 @@ class CANInterface:
             # print(f"pcan_list",pcan_list)
             return self.pcan_info
         else:
-            raise RuntimeError(
-                f"检测到{len(pcan_configs)}个 PCAN 设备，请只保留一个再重试："
+            # 多设备时不 raise，避免应用启动/搜索阶段直接崩掉；取第一个并带 warning
+            first = pcan_configs[0]
+            names = ", ".join(
+                str(c.get("device_name") or c.get("channel") or "?") for c in pcan_configs
             )
+            warning = (
+                f"检测到{len(pcan_configs)}个 PCAN 设备，已选用第一个"
+                f"（{first.get('device_name', first.get('channel', '?'))}）。"
+                f"全部设备: {names}"
+            )
+            logging.warning(warning)
+            self.pcan_info['Device_name'] = first['device_name']
+            self.pcan_info['Channel'] = first['channel']
+            self.pcan_info['Interface'] = first['interface']
+            self.pcan_info['warning'] = warning
+            self.device_name = self.pcan_info['Device_name']
+            self.channel = self.pcan_info['Channel']
+            self.interface = self.pcan_info['Interface']
+            return self.pcan_info
 
     def connect(self):
         # 直接判断一下有没有探测到 PCAN：
@@ -436,18 +452,6 @@ class CANInterface:
             return self.send_can_frame(main_board_id, 0x01, [param1 & 0xFF, param2 & 0xFF])
         return {'status': 'Error', 'message': f'未知控制命令: {command}'}
 
-    def send_control_command(self, main_board_id, output_num, new_status):
-        """发送控制命令到 CAN 总线（兼容旧前端继电器/模式接口）。"""
-        if output_num == 9:
-            command = 'auto' if new_status else 'manual'
-            return self.send_web_control(main_board_id, command)
-        lock_id = output_num - 1
-        lock_state = 0x00 if new_status else 0x01
-        return self.send_web_control(main_board_id, 'lock', lock_id, lock_state)
-    
-
-
-
 
 # if __name__ == "__main__":
 #     can_interface = CANInterface()              #can初始化
@@ -535,6 +539,11 @@ class Can_Api():
     
     def disconnect_can(self):               #  """前端调用：断开 PCAN"""
         result = self.can_interface.disconnect()
+        try:
+            # 标离线，但保留曾接入主机，列表不清空
+            self.data_storage.mark_all_boards_offline()
+        except Exception as e:
+            logger.warning("断开后标记主机离线失败: %s", e)
         return{
             "status": result["status"],
             "is_connected":self.can_interface.is_connected,
@@ -550,43 +559,49 @@ class Can_Api():
 
     def getHostProblem(self,hostStatus):
         
-        # 过滤出有问题的 host
-        hostProblemsX = [
-            host for host in hostStatus
-            if host.get('faultCount', 0) > 0 or host.get('alertLevel', 0) > 0 or host.get('alertCount', 0) > 0
-        ]
-        
-        #filtered_status_list = [status for status in status_list if status['status'] != '离线']
-
+        # 有故障/警报，或主板离线，都进故障栏（返回独立副本，避免与 hostStatus 共享引用）
         hostProblems = []
+        for host in hostStatus or []:
+            is_offline = bool(host.get('is_offline')) or host.get('status') == '离线'
+            if not (
+                is_offline
+                or host.get('faultCount', 0) > 0
+                or host.get('alertLevel', 0) > 0
+                or host.get('alertCount', 0) > 0
+            ):
+                continue
 
-        # 更新问题描述
-        for problem in hostProblemsX:
             descriptions = []
-            
-            # 如果有火警，添加火警描述
-            if problem.get('alertLevel', 0) > 0:
-                descriptions.append(f'最高警报级别{problem["alertLevel"]}')
-            
-            # 如果有警报，添加警报描述
-            if problem.get('alertCount', 0) > 0:
-                descriptions.append(f'出现{problem["alertCount"]}个警报')
-            
-            # 如果有故障，添加故障描述
-            if problem.get('faultCount', 0) > 0:
-                descriptions.append(f'出现{problem["faultCount"]}个故障')
-            
-            # 合并所有描述
-            problem['problem'] = '；'.join(descriptions)
-            
-            # 设置问题的严重程度（用于颜色显示）
-            problem['severity'] = 'alert' if problem.get('alertLevel', 0) > 0 else 'fault'
-            
-            # 检查是否已查看
-            # problem['viewed'] = (problem['hostname'] + problem['problem']) in viewed_problems
-                        
-            hostProblems.append(problem)
-            
+            if is_offline:
+                descriptions.append('主板离线')
+
+            if host.get('alertLevel', 0) > 0:
+                descriptions.append(f'最高警报级别{host["alertLevel"]}')
+
+            if host.get('alertCount', 0) > 0:
+                descriptions.append(f'出现{host["alertCount"]}个警报')
+
+            # 离线已单独写「主板离线」，其余故障数扣 1，避免「出现1个故障」重复指同一条
+            extra_faults = int(host.get('faultCount', 0) or 0)
+            if is_offline:
+                extra_faults = max(0, extra_faults - 1)
+            if extra_faults > 0:
+                descriptions.append(f'出现{extra_faults}个故障')
+
+            item = {
+                'hostname': host.get('hostname'),
+                'zhujiid': host.get('zhujiid'),
+                'sensorCount': host.get('sensorCount', 0),
+                'faultCount': host.get('faultCount', 0),
+                'alertCount': host.get('alertCount', 0),
+                'alertLevel': host.get('alertLevel', 0),
+                'status': host.get('status'),
+                'is_offline': is_offline,
+                'problem': '；'.join(descriptions) if descriptions else '主板离线',
+                'severity': 'alert' if host.get('alertLevel', 0) > 0 else 'fault',
+            }
+            hostProblems.append(item)
+
         return hostProblems
     
     def getFaults(self,detectors):  # 获得探测器的各种报错
@@ -705,12 +720,58 @@ class Can_Api():
                 
         return faults
 
+    @staticmethod
+    def _fault_dedupe_key(item):
+        """把两套故障源压成可比对的 key，避免中间栏同一问题出现两次。"""
+        import re
+        name = str((item or {}).get("name") or "").strip()
+        desc = str((item or {}).get("description") or "").strip()
+        blob = f"{name} {desc}"
+
+        det = re.search(r"探测器\s*(\d+)", blob)
+        ctrl = re.search(r"(?:分区)?控制器\s*(\d+)", blob)
+
+        kinds = []
+        for token in (
+            "离线", "硬件故障", "硬件", "手动报警", "主电", "备电",
+            "CAN1", "CAN2", "烟雾", "温度", "CO", "VOC", "氢气",
+            "超标", "上升", "检测到烟雾", "警报", "故障",
+        ):
+            if token in blob:
+                kinds.append(token)
+        kind = "|".join(kinds) if kinds else desc
+
+        if det:
+            return f"d:{det.group(1)}:{kind}"
+        if ctrl:
+            return f"c:{ctrl.group(1)}:{kind}"
+        if "手动报警" in blob:
+            return "manual"
+        if "主电" in blob or "备电" in blob:
+            return f"power:{kind}"
+        if "CAN1" in blob or "CAN2" in blob:
+            return f"can:{kind}"
+        return f"x:{name}|{desc}"
+
+    def merge_host_faults(self, detector_faults, active_faults):
+        """active_faults（0x10 当前表）优先，探测器现场状态补缺并去重。"""
+        merged = []
+        seen = set()
+        for item in list(active_faults or []) + list(detector_faults or []):
+            if not isinstance(item, dict):
+                continue
+            key = self._fault_dedupe_key(item)
+            if key in seen:
+                continue
+            seen.add(key)
+            merged.append(item)
+        return merged
+
     def get_all_hosts(self):
         whole = {}
+        # 未连接也返回曾接入主机（离线），列表不清空
         whole['hostStatus'] = self.can_interface.data_storage.get_all_mainboard_status()
-        #print(777,whole['hostStatus'])
-        whole['hostProblems'] = self.getHostProblem(whole['hostStatus']) #有问题 swgao ['主机错误xxx'] #
-        #print(222,whole)
+        whole['hostProblems'] = self.getHostProblem(whole['hostStatus'])
         return whole
 
     def get_host_data(self, hid):
@@ -737,26 +798,19 @@ class Can_Api():
             detector['voc'] = f'{detector["vocValue"]*10}ppm'     
             detector['hydrogen'] = f'{detector["hydrogenValue"]*10}ppm'         
                                                  
-        currentHostFaults = self.getFaults(detectors)
-        # # 追加：从历史记录里把“手动报警”同步到中间栏
-        # hist = self.data_storage.get_history(hid, limit=50)
-        # if any((r.get("level") == "warning") and ("手动报警" in r.get("message", "")) for r in hist):
-        #     currentHostFaults.insert(0, {
-        #         "name": "主机",
-        #         "description": "手动报警触发"
-        #     }) 
-        # # 新增：把历史里的故障、报警同步到中间栏
-        # for r in hist:
-        #     if r.get("level") == "fault":
-        #         currentHostFaults.append({"name": "故障", "description": r.get("message", "")})
-        #     elif r.get("level") == "warning" and "手动报警" not in r.get("message", ""):
-        #         currentHostFaults.append({"name": "警报", "description": r.get("message", "")})  
-        # 中间栏：用当前故障表（实时），不用历史全量
-        main_board = self.data_storage.main_boards.get(hid)
-        if main_board is not None:
-            active_faults = main_board.get("active_faults", {})
-            for item in active_faults.values():
-                currentHostFaults.append(item)
+        currentHostFaults = self.merge_host_faults(
+            self.getFaults(detectors),
+            self.data_storage.get_active_faults_list(hid),
+        )
+
+        # PC 侧判定主板离线 → 确保详情故障栏有「主板离线」（active_faults 已同步时通常已有）
+        if xhost.get('status') == '离线' or xhost.get('is_offline'):
+            offline_item = {"name": "故障", "description": "主板离线"}
+            if not any(
+                isinstance(f, dict) and "主板离线" in str(f.get("description", ""))
+                for f in currentHostFaults
+            ):
+                currentHostFaults = [offline_item] + list(currentHostFaults)
 
         # 顶部总数
         selectedHostInfo["problemCount"] = len(currentHostFaults)
@@ -777,8 +831,8 @@ class Can_Api():
         #print(666,host['subboards'])
         host['currentHostFaults'] = currentHostFaults
         host['outputsStatus'] =  xhost['outputs']#[1,0,1,1,1,0,1,1]#
-        host['outputslockStatus'] = xhost['outputs_lock']#[1,1,1,1,1,1,1,1]#
-        host['dcControlStatus'] = xhost['outputs']#[1,0,1,1,1,1,0,1]#          #???????
+        # Data[7] 是自动/手动，不是输出锁
+        host['isAutoMode'] = bool(xhost.get('is_auto_mode', True))
         host['inputsStatus'] = xhost['inputs']#[1,1,1,0,1,1,1,1]#
         
         #print(444,xhost['outputs'])
@@ -795,36 +849,10 @@ class Can_Api():
         """获取所有探测器状态"""
         return self.can_interface.get_all_detector_status(main_board_id)
 
-    def control_dc(self, hostid, switch_number, status):
-        """
-        前端点击控制开关时调用
-
-        hostid         : 主机ID（主板ID）
-        switch_number  : 1~8 表示继电器输出编号，9 表示自动/手动模式
-        status         : True / False
-        """
-        try:
-            result = self.can_interface.send_control_command(
-                main_board_id=hostid,
-                output_num=switch_number,
-                new_status=status
-            )
-
-            if result.get("status") not in ("OK", "Connected"):
-                return {
-                    "status": "error",
-                    "message": result.get("message", "发送 CAN 控制命令失败")
-                }
-
-            return {"status": "success"}
-
-        except Exception as e:
-            logging.error(f"控制输出失败: {e}")
-            return {"status": "error", "message": str(e)}
-
     def send_host_control(self, hostid, command, param1=0, param2=0):
         """前端主机控制面板：按 STM32 网页 CAN 协议下发命令。"""
         try:
+            hostid = int(hostid)
             result = self.can_interface.send_web_control(
                 main_board_id=hostid,
                 command=command,
@@ -836,34 +864,10 @@ class Can_Api():
                     "status": "error",
                     "message": result.get("message", "发送 CAN 控制命令失败"),
                 }
-            # 网页控制成功后，按需写入右侧历史
+            # 自动/手动内存更新 + 历史补写（内部加锁；与 MCU 0x10 重复时由 History_data 短时去重）
             cmd = str(command).lower()
-            need_history = cmd in ("auto", "manual", "fire_on", "fire_off")
-            if need_history:
-                if hostid not in self.data_storage.main_boards:
-                    self.data_storage.main_boards[hostid] = {
-                        'board': MainBoard(),
-                        'subboards': {},
-                        'detectors': {},
-                        'history': History_data(),
-                        'active_faults': {},
-                    }
-                hist = self.data_storage.main_boards[hostid]['history']
-                if cmd in ("auto", "manual"):
-                    # type=3, p0=0x02, p1=0x06；id=1→自动，id=0→手动
-                    event_id = 0x01 if cmd == "auto" else 0x00
-                    payload = [0x02, 0x06, event_id, 3, 0, 0, 0, 0]
-                    hist.update_from_data(payload)
-                elif cmd in ("fire_on", "fire_off"):
-                    # type=3, p0=0x03；id=1/2→灭火器编号；p1=1开启/0关闭
-                    fire_id = (int(param1) & 0xFF) + 1
-                    if fire_id not in (1, 2):
-                        fire_id = 1
-                    p1 = 0x01 if cmd == "fire_on" else 0x00
-                    payload = [0x03, p1, fire_id, 3, 0, 0, 0, 0]
-                    hist.update_from_data(payload)
-                self.data_storage.mark_history_dirty()
-                self.data_storage.flush_history_to_file(self.history_file, min_interval_sec=0)
+            if cmd in ("auto", "manual", "fire_on", "fire_off"):
+                self.data_storage.apply_web_control_history(hostid, cmd, param1)
 
             return {"status": "success"}
         except Exception as e:
@@ -888,9 +892,6 @@ class Can_Api():
                 "has_frame": False,
                 "frame": None
             }
-    #下面有 control_dc 
-    # def send_control(self, main_board_id, output_num, new_status):
-    #     return self.can_interface.send_control_command(main_board_id, output_num, new_status)
     
     # === 如果要用 pywebview + Vue，就这样写 main ===
     
@@ -914,16 +915,7 @@ class Can_Api():
     def save_history_file(self, main_board_id, records):
         """前端合并历史后回写：更新内存并落盘到 exe 目录。"""
         try:
-            if main_board_id not in self.data_storage.main_boards:
-                self.data_storage.main_boards[main_board_id] = {
-                    'board': MainBoard(),
-                    'subboards': {},
-                    'detectors': {},
-                    'history': History_data(),
-                }
-            self.data_storage.main_boards[main_board_id]['history'].records = records or []
-            self.data_storage.mark_history_dirty()
-            self.data_storage.flush_history_to_file(self.history_file, min_interval_sec=0)
+            self.data_storage.replace_history_records(main_board_id, records)
             return {"status": "success"}
         except Exception as e:
             logger.error("save_history_file 失败: %s", e)

@@ -1,6 +1,8 @@
 import json
+import os
+import threading
+import time
 from dataclasses import dataclass, field
-import time  # 添加在文件开头
 
 @dataclass
 class MainBoard:
@@ -10,10 +12,12 @@ class MainBoard:
     fault_count: int = 0              # 故障数量
     alarm_count: int = 0              # 警报数量
     max_alarm_level: int = 0          # 警报最高级别
-    outputs: list = field(default_factory=lambda: [False] * 8)  # 8个输出状态
-    inputs: list = field(default_factory=lambda: [False] * 8)   # 8个输入状态
-    outputs_lock: list = field(default_factory=lambda: [False] * 8)  # 8个输出状态锁
-    last_update_time: float = field(default_factory=time.time)  # 最后更新时间
+    outputs: list = field(default_factory=lambda: [False] * 8)  # 8个输出状态 (Data[5])
+    inputs: list = field(default_factory=lambda: [False] * 8)   # 8个输入状态 (Data[6])
+    # MCU: zhuban_status[7] = auto_mode_signal；1=自动，0=手动（不是输出锁）
+    is_auto_mode: bool = True
+    last_update_time: float = 0.0  # 最后收到该机 CAN 帧的时间；0 表示当前离线/未见帧
+    ever_seen: bool = False  # 曾接入过（本会话收过帧，或从 history 恢复），列表保留不丢
 
     def update_from_data(self, frame_type, data):
         """更新主板数据
@@ -36,9 +40,8 @@ class MainBoard:
             input_byte = data[6]
             self.inputs = [bool(input_byte & (1 << i)) for i in range(8)]  # 从低位到高位
 
-            # 处理输出锁状态
-            output_lock_byte = data[7]  # 使用第8个字节作为输出锁状态
-            self.outputs_lock = [bool(output_lock_byte & (1 << i)) for i in range(8)]  # 从低位到高位
+            # Data[7]：整机自动/手动（MCU get_auto_mode_signal，非 0 为自动）
+            self.is_auto_mode = bool(data[7])
             
             self.last_update_time = time.time()
 
@@ -52,7 +55,7 @@ class MainBoard:
             print(f"警报最高级别: {self.max_alarm_level}")
             print(f"输出状态: {self.outputs}")
             print(f"输入状态: {self.inputs}")
-            print(f"输出状态锁: {self.outputs_lock}")
+            print(f"自动模式: {self.is_auto_mode}")
             print(f"更新时间: {time.strftime('%Y-%m-%d %H:%M:%S', time.localtime(self.last_update_time))}\n")
             '''
 
@@ -189,6 +192,18 @@ class History_data:
             f"p0=0x{param0:02X} p1=0x{param1:02X} "
             f"level={level} msg={msg} raw={[f'0x{x:02X}' for x in rec['raw']]}"
         )
+
+        # 网页补写 + MCU 0x10 常在短时间内各来一条，按关键字段去重
+        if self.records:
+            last = self.records[-1]
+            same_key = (
+                last.get("type") == event_type
+                and last.get("id") == event_id
+                and last.get("param0") == param0
+                and last.get("param1") == param1
+            )
+            if same_key and (rec["time"] - float(last.get("time") or 0)) < 2.0:
+                return
 
         self.records.append(rec)
         if len(self.records) > 2000:
@@ -354,7 +369,7 @@ class History_data:
                     return ("fault", f"探测器{event_id}号硬件故障")
                 if param1==0x04:
                     # return ("fault", f"探测器{event_id}号初始化")
-                    return("Null")
+                    return ("null", "Null")  # 忽略初始化；须为二元组，供 level, msg = ... 解包
                 return ("unknown", f"探测器{event_id}号事件未知(type=0x00, code=0x{param1:02X})")
             # 探测器、控制器离线
             if 1 <= event_id <= 200 and param0 == 0x01:
@@ -427,108 +442,247 @@ class History_data:
 class DataStorage:
     def __init__(self):
         self.main_boards = {}  # 存储所有主板数据
+        # CAN 回调 / UI 读 / 落盘共用；RLock 避免 update→flush 重入死锁
+        self._lock = threading.RLock()
         # ===== 历史落盘配置 =====
         self.history_file = "history.json"
         self._history_dirty = False
         self._history_last_flush = 0.0
 
-    def update_data(self, frame):
-        """更新数据存储"""
-        main_board_id = frame['main_board_id']
-        sub_board_id = frame['sub_board_id']
-        frame_type = frame['frame_type']
-        data = frame['data']
-
-        # 确保主板存在
+    def _ensure_main_board(self, main_board_id):
+        """调用方须已持有 self._lock。"""
         if main_board_id not in self.main_boards:
             self.main_boards[main_board_id] = {
                 'board': MainBoard(),
-                'subboards': {},    # 改为字典，用子板ID作为键
-                'detectors': {},    # 改为字典，用探测器ID作为键 
-                'history' : History_data(),     # 加入历史数据列表
-                'active_faults': {},   # 当前故障、警报
+                'subboards': {},
+                'detectors': {},
+                'history': History_data(),
+                'active_faults': {},
             }
+        return self.main_boards[main_board_id]
 
-        # 根据帧类型更新相应数据
-        if frame_type == 0x01:  # 主板数据
-            self.main_boards[main_board_id]['board'].update_from_data(frame_type, data)
-            
-        elif frame_type == 0x02:  # 子板数据
-            # 如果子板不存在，创建新的子板
-            if sub_board_id not in self.main_boards[main_board_id]['subboards']:
-                self.main_boards[main_board_id]['subboards'][sub_board_id] = SubBoard()
-            self.main_boards[main_board_id]['subboards'][sub_board_id].update_from_data(frame_type, data)
-            # 探测器离线报故障，连线删除报错
-            active_faults = self.main_boards[main_board_id].setdefault('active_faults', {})
-            offline_key = "controller_" + str(sub_board_id)
-            if offline_key in active_faults:
-                del active_faults[offline_key]
-            
-        elif frame_type in [0x03, 0x04, 0x05]:  # 探测器数据
-            # 如果探测器不存在，创建新的探测器
-            if sub_board_id not in self.main_boards[main_board_id]['detectors']:
-                self.main_boards[main_board_id]['detectors'][sub_board_id] = Detector()
-            self.main_boards[main_board_id]['detectors'][sub_board_id].update_from_data(frame_type, data)
-            # 探测器离线报故障，连线删除报错
-            active_faults = self.main_boards[main_board_id].setdefault('active_faults', {})
-            offline_key = "detector_" + str(sub_board_id)
-            if offline_key in active_faults:
-                del active_faults[offline_key]
-        elif frame_type == 0x10:
-            self.main_boards[main_board_id]['history'].update_from_data(data)
-            self.mark_history_dirty()
-            self.flush_history_to_file()   # 默认 1 秒限速写一次
-            ##########################
-            # 同步「当前故障」给中间栏用
-            active_faults = self.main_boards[main_board_id].setdefault('active_faults', {})
-            param0 = int(data[0])
-            param1 = int(data[1])
-            event_id = int(data[2])
-            event_type = int(data[3])
-            level, message = self.main_boards[main_board_id]['history']._decode_message(event_type, event_id, param0, param1)
-            if not message or message == "Null":
-                pass
-            elif "复位" in message:
-                # 复位：中间栏全部清空
-                active_faults.clear()
-            elif "恢复主电" in message:
-                # 电源恢复：去掉电源类当前故障
-                if "power" in active_faults:
-                    del active_faults["power"]
-            elif level == "fault" or level == "warning":
-                # 发生故障、报警：写入当前表（同一种只保留一条）
-                if "手动报警" in message:
-                    fault_key = "manual"
-                    fault_name = "主机"
-                    fault_desc = "手动报警触发"
-                elif "备电" in message or "主电" in message or event_id == 41:
-                    fault_key = "power"
-                    fault_name = "故障"
-                    fault_desc = message
-                elif "控制器" in message and "离线" in message:
-                    fault_key = "controller_" + str(event_id)
-                    fault_name = "故障"
-                    fault_desc = message
-                elif "探测器" in message and "离线" in message:
-                    fault_key = "detector_" + str(event_id)
-                    fault_name = "故障"
-                    fault_desc = message
-                elif "CAN1" in message:
-                    fault_key = "can1"
-                    fault_name = "故障"
-                    fault_desc = message
-                elif "CAN2" in message:
-                    fault_key = "can2"
-                    fault_name = "故障"
-                    fault_desc = message
+    def apply_web_control_history(self, hostid, cmd, param1=0):
+        """网页控制成功后的内存副作用：模式乐观更新 + 历史补写（内部加锁）。"""
+        cmd = str(cmd).lower()
+        with self._lock:
+            mb = self._ensure_main_board(hostid)
+            if cmd in ("auto", "manual"):
+                mb['board'].is_auto_mode = (cmd == "auto")
+                event_id = 0x01 if cmd == "auto" else 0x00
+                payload = [0x02, 0x06, event_id, 3, 0, 0, 0, 0]
+                mb['history'].update_from_data(payload)
+            elif cmd in ("fire_on", "fire_off"):
+                fire_id = (int(param1) & 0xFF) + 1
+                if fire_id not in (1, 2):
+                    fire_id = 1
+                p1 = 0x01 if cmd == "fire_on" else 0x00
+                payload = [0x03, p1, fire_id, 3, 0, 0, 0, 0]
+                mb['history'].update_from_data(payload)
+            else:
+                return
+            self._history_dirty = True
+        self.flush_history_to_file(min_interval_sec=0)
+
+    def get_active_faults_list(self, hostid):
+        """返回当前故障列表（仅 UI 字段），不含内部 pending_history。"""
+        with self._lock:
+            mb = self.main_boards.get(hostid)
+            if mb is None:
+                return []
+            out = []
+            for item in (mb.get("active_faults") or {}).values():
+                if not isinstance(item, dict):
+                    continue
+                out.append({
+                    "name": item.get("name", "故障"),
+                    "description": item.get("description", ""),
+                })
+            return out
+
+    def replace_history_records(self, hostid, records):
+        """整表替换某机历史（兼容旧 save_history_file）。"""
+        with self._lock:
+            mb = self._ensure_main_board(hostid)
+            mb['history'].records = list(records or [])
+            self._history_dirty = True
+        self.flush_history_to_file(min_interval_sec=0)
+
+    def _history_append_record(self, main_board_id, rec):
+        """直接追加一条历史（调用方已持锁）。"""
+        if not rec:
+            return
+        hist = self.main_boards[main_board_id]['history']
+        hist.records.append(dict(rec))
+        if len(hist.records) > 2000:
+            hist.records = hist.records[-2000:]
+        self._history_dirty = True
+
+    def _flush_active_fault_to_history(self, main_board_id, fault_key, resolve_note=None):
+        """
+        故障/警报从中间栏移除时写入历史。
+        发生时只进 active_faults；解决后才进历史记录。
+        """
+        active = self.main_boards[main_board_id].setdefault('active_faults', {})
+        item = active.pop(fault_key, None)
+        if not item:
+            return
+        # PC 合成的主板离线：恢复时单独记一条
+        if fault_key == "mainboard_offline":
+            self._history_append_record(main_board_id, {
+                "time": time.time(),
+                "type": 4,
+                "id": 0,
+                "param0": 0,
+                "param1": 0,
+                "level": "info",
+                "message": resolve_note or "主板离线（已恢复）",
+                "raw": [],
+            })
+            return
+        pending = item.get("pending_history")
+        if isinstance(pending, dict):
+            rec = dict(pending)
+            # 解决时刻入历史；文案保留原故障描述，便于对照
+            rec["time"] = time.time()
+            if resolve_note:
+                rec["message"] = f"{item.get('description', rec.get('message', ''))}（{resolve_note}）"
+            else:
+                desc = item.get("description") or rec.get("message") or ""
+                rec["message"] = f"{desc}（已恢复）" if desc else "故障已恢复"
+            self._history_append_record(main_board_id, rec)
+        else:
+            self._history_append_record(main_board_id, {
+                "time": time.time(),
+                "type": 4,
+                "id": 0,
+                "param0": 0,
+                "param1": 0,
+                "level": "info",
+                "message": f"{item.get('description', '故障')}（已恢复）",
+                "raw": [],
+            })
+
+    def _flush_all_active_faults_to_history(self, main_board_id, resolve_note="已清除"):
+        """复位等：中间栏全部落地历史后清空。"""
+        active = self.main_boards[main_board_id].setdefault('active_faults', {})
+        for key in list(active.keys()):
+            if key == "mainboard_offline":
+                # 仍离线的合成项：复位不落历史，稍后由心跳同步加回
+                active.pop(key, None)
+                continue
+            self._flush_active_fault_to_history(main_board_id, key, resolve_note=resolve_note)
+
+    def _classify_active_fault(self, message, event_id, level):
+        """把解码文案映射到 active_faults 的 key/展示名。"""
+        if "手动报警" in message:
+            return "manual", "主机", "手动报警触发"
+        if "备电" in message or "主电" in message or event_id == 41:
+            return "power", "故障", message
+        if "控制器" in message and "离线" in message:
+            return "controller_" + str(event_id), "故障", message
+        if "探测器" in message and "离线" in message:
+            return "detector_" + str(event_id), "故障", message
+        if "CAN1" in message:
+            return "can1", "故障", message
+        if "CAN2" in message:
+            return "can2", "故障", message
+        return message, ("故障" if level == "fault" else "警报"), message
+
+    def _make_pending_history(self, data, level, message):
+        param0 = int(data[0])
+        param1 = int(data[1])
+        event_id = int(data[2])
+        event_type = int(data[3])
+        return {
+            "time": time.time(),
+            "type": event_type,
+            "id": event_id,
+            "param0": param0,
+            "param1": param1,
+            "level": level,
+            "message": message,
+            "raw": list(data),
+        }
+
+    def update_data(self, frame):
+        """更新数据存储"""
+        with self._lock:
+            main_board_id = frame['main_board_id']
+            sub_board_id = frame['sub_board_id']
+            frame_type = frame['frame_type']
+            data = frame['data']
+
+            self._ensure_main_board(main_board_id)
+
+            # 任意该机帧都刷新心跳（原先只刷 0x01，仅有子板/探测器帧时会误判离线）
+            if frame_type in (0x01, 0x02, 0x03, 0x04, 0x05, 0x10):
+                board = self.main_boards[main_board_id]['board']
+                board.last_update_time = time.time()
+                board.ever_seen = True
+
+            # 根据帧类型更新相应数据
+            if frame_type == 0x01:  # 主板数据
+                self.main_boards[main_board_id]['board'].update_from_data(frame_type, data)
+                
+            elif frame_type == 0x02:  # 子板数据
+                if sub_board_id not in self.main_boards[main_board_id]['subboards']:
+                    self.main_boards[main_board_id]['subboards'][sub_board_id] = SubBoard()
+                self.main_boards[main_board_id]['subboards'][sub_board_id].update_from_data(frame_type, data)
+                # 控制器恢复在线 → 中间栏清除并写入历史
+                offline_key = "controller_" + str(sub_board_id)
+                if offline_key in self.main_boards[main_board_id].setdefault('active_faults', {}):
+                    self._flush_active_fault_to_history(main_board_id, offline_key, resolve_note="已恢复")
+                    self._flush_history_to_file_locked()
+                
+            elif frame_type in [0x03, 0x04, 0x05]:  # 探测器数据
+                if sub_board_id not in self.main_boards[main_board_id]['detectors']:
+                    self.main_boards[main_board_id]['detectors'][sub_board_id] = Detector()
+                self.main_boards[main_board_id]['detectors'][sub_board_id].update_from_data(frame_type, data)
+                # 探测器恢复在线 → 中间栏清除并写入历史
+                offline_key = "detector_" + str(sub_board_id)
+                if offline_key in self.main_boards[main_board_id].setdefault('active_faults', {}):
+                    self._flush_active_fault_to_history(main_board_id, offline_key, resolve_note="已恢复")
+                    self._flush_history_to_file_locked()
+
+            elif frame_type == 0x10:
+                # 故障/警报：先只进中间栏；解决后再进历史。操作类 info 仍直接进历史。
+                hist = self.main_boards[main_board_id]['history']
+                param0 = int(data[0])
+                param1 = int(data[1])
+                event_id = int(data[2])
+                event_type = int(data[3])
+                level, message = hist._decode_message(event_type, event_id, param0, param1)
+                active_faults = self.main_boards[main_board_id].setdefault('active_faults', {})
+
+                if not message or message == "Null":
+                    pass
+                elif "复位" in message:
+                    # 中间栏未解决项全部落历史，再记复位本身
+                    self._flush_all_active_faults_to_history(main_board_id, resolve_note="复位清除")
+                    hist.update_from_data(data)
+                    self._history_dirty = True
+                    self._flush_history_to_file_locked()
+                elif "恢复主电" in message:
+                    if "power" in active_faults:
+                        self._flush_active_fault_to_history(main_board_id, "power", resolve_note="已恢复")
+                    hist.update_from_data(data)
+                    self._history_dirty = True
+                    self._flush_history_to_file_locked()
+                elif level in ("fault", "warning"):
+                    # 当前故障/警报：只进中间栏，不进历史
+                    fault_key, fault_name, fault_desc = self._classify_active_fault(
+                        message, event_id, level
+                    )
+                    active_faults[fault_key] = {
+                        "name": fault_name,
+                        "description": fault_desc,
+                        "pending_history": self._make_pending_history(data, level, message),
+                    }
                 else:
-                    fault_key = message
-                    fault_name = "故障" if level == "fault" else "警报"
-                    fault_desc = message
-                active_faults[fault_key] = {
-                    "name": fault_name,
-                    "description": fault_desc,
-                }
+                    # 消音/模式/灭火器等操作日志：直接进历史
+                    hist.update_from_data(data)
+                    self._history_dirty = True
+                    self._flush_history_to_file_locked()
         # 在更新完数据后打印所有主板信息
         '''
         print("\n=== 所有主板数据 ===")
@@ -549,6 +703,10 @@ class DataStorage:
         '''
 
     def get_all_detector_status(self, main_board_id=None):
+        with self._lock:
+            return self._get_all_detector_status_unlocked(main_board_id)
+
+    def _get_all_detector_status_unlocked(self, main_board_id=None):
         """获取指定主板下的所有探测器状态
         Args:
             main_board_id: 主板ID，如果为None则获取所有主板的探测器状态
@@ -615,6 +773,10 @@ class DataStorage:
         return status_list
 
     def get_all_subboard_status(self, main_board_id=None):
+        with self._lock:
+            return self._get_all_subboard_status_unlocked(main_board_id)
+
+    def _get_all_subboard_status_unlocked(self, main_board_id=None):
         """获取指定主板下的所有子板状态
         Args:
             main_board_id: 主板ID，如果为None则获取所有主板的子板状态
@@ -675,148 +837,107 @@ class DataStorage:
         return fault_count, alert_count
 
     def get_all_mainboard_status(self, main_board_id=None):
-        """获取主板状态"""
-        status_list = []
-        
+        with self._lock:
+            return self._get_all_mainboard_status_unlocked(main_board_id)
+
+    def _sync_mainboard_offline_fault(self, board_id, board, is_online):
+        """PC 心跳判定离线时写入 active_faults；恢复在线则落历史。调用方须已持锁。"""
+        mb = self.main_boards.get(board_id)
+        if not mb:
+            return
+        active = mb.setdefault("active_faults", {})
+        key = "mainboard_offline"
+        if board.ever_seen and not is_online:
+            if key not in active:
+                active[key] = {
+                    "name": "故障",
+                    "description": "主板离线",
+                    "pending_history": {
+                        "time": time.time(),
+                        "type": 4,
+                        "id": 0,
+                        "param0": 0,
+                        "param1": 0,
+                        "level": "fault",
+                        "message": "主板离线",
+                        "raw": [],
+                    },
+                }
+        elif key in active:
+            self._flush_active_fault_to_history(board_id, key, resolve_note="已恢复")
+            self._flush_history_to_file_locked()
+
+    def _build_mainboard_status(self, board_id, board):
+        """组装单台主机状态；离线时通过 active_faults 计入「主板离线」。"""
+        is_online = self.is_board_online(board)
+        self._sync_mainboard_offline_fault(board_id, board, is_online)
+        fault_count, alert_count = self.count_from_active_faults(board_id)
+        return {
+            'hostname': f'主机{board_id}',
+            'zhujiid': board_id,
+            'sensorCount': board.detector_online_count,
+            'faultCount': fault_count,
+            'alertCount': alert_count,
+            'alertLevel': board.max_alarm_level,
+            'inputs': list(board.inputs) if board.inputs is not None else [False] * 8,
+            'outputs': list(board.outputs) if board.outputs is not None else [False] * 8,
+            'is_auto_mode': board.is_auto_mode,
+            'is_offline': not is_online,
+            'status': '离线' if not is_online else (
+                '火警' if board.max_alarm_level >= 3 else
+                '异常' if (fault_count > 0 or alert_count > 0) else
+                '正常'
+            ),
+        }
+
+    def _get_all_mainboard_status_unlocked(self, main_board_id=None):
+        """获取主板状态。曾接入过的主机（ever_seen）一律保留在列表，离线不删。"""
         if main_board_id is not None:
-            # 获取指定主板状态
             if main_board_id in self.main_boards:
                 board = self.main_boards[main_board_id]['board']
-                is_online = self.is_board_online(board)
-                # status = {
-                #     'hostname': f'主机{main_board_id}',
-                #     'zhujiid': main_board_id,
-                #     'sensorCount': board.detector_online_count,
-                #     'faultCount': board.fault_count,
-                #     'alertCount': board.alarm_count,
-                #     'alertLevel': board.max_alarm_level,
-                #     'inputs': board.inputs,
-                #     'outputs': board.outputs,
-                #     'outputs_lock': board.outputs_lock,
-                #     'status': '离线' if not is_online else (
-                #         '火警' if board.max_alarm_level >= 3 else
-                #         '异常' if board.fault_count > 0 else
-                #         '正常'
-                #     )
-                # }
-                fault_count, alert_count = self.count_from_active_faults(main_board_id)
-                status = {
-                    'hostname': f'主机{main_board_id}',
-                    'zhujiid': main_board_id,
-                    'sensorCount': board.detector_online_count,
-                    'faultCount': fault_count,
-                    'alertCount': alert_count,
-                    'alertLevel': board.max_alarm_level,
-                    'inputs': board.inputs,
-                    'outputs': board.outputs,
-                    'outputs_lock': board.outputs_lock,
-                    'status': '离线' if not is_online else (
-                        '火警' if board.max_alarm_level >= 3 else
-                        '异常' if (fault_count > 0 or alert_count > 0) else
-                        '正常'
-                    )
-                }
-                return [status]  # 返回单个状态的列表
-            else:
-                # 如果主机ID不存在，返回未知状态
-                status = {
-                    'hostname': f'主机{main_board_id}',
-                    'zhujiid': main_board_id,
-                    'sensorCount': 0,
-                    'faultCount': 0,
-                    'alertCount': 0,
-                    'alertLevel': 0,
-                    'inputs': [False] * 8,
-                    'outputs': [False] * 8,
-                    'outputs_lock': [False] * 8,
-                    'status': '未知'
-                }
-                return [status]  # 返回单个状态的列表
-        else:
-            # 获取所有主板状态
-            for board_id in range(1, 201):
-                if board_id in self.main_boards:
-                    board = self.main_boards[board_id]['board']
-                    is_online = self.is_board_online(board)
-                    # status = {
-                    #     'hostname': f'主机{board_id}',
-                    #     'zhujiid': board_id,
-                    #     'sensorCount': board.detector_online_count,
-                    #     'faultCount': board.fault_count,
-                    #     'alertCount': board.alarm_count,
-                    #     'alertLevel': board.max_alarm_level,
-                    #     'inputs': board.inputs,
-                    #     'outputs': board.outputs,
-                    #     'outputs_lock': board.outputs_lock,
-                    #     'status': '离线' if not is_online else (
-                    #         '火警' if board.max_alarm_level >= 3 else
-                    #         '异常' if board.fault_count > 0 else
-                    #         '正常'
-                    #     )
-                    # }
-                    fault_count, alert_count = self.count_from_active_faults(board_id)
-                    status = {
-                        'hostname': f'主机{board_id}',
-                        'zhujiid': board_id,
-                        'sensorCount': board.detector_online_count,
-                        'faultCount': fault_count,
-                        'alertCount': alert_count,
-                        'alertLevel': board.max_alarm_level,
-                        'inputs': board.inputs,
-                        'outputs': board.outputs,
-                        'outputs_lock': board.outputs_lock,
-                        'status': '离线' if not is_online else (
-                            '火警' if board.max_alarm_level >= 3 else
-                            '异常' if (fault_count > 0 or alert_count > 0) else
-                            '正常'
-                        )
-                    }
-                    status_list.append(status)
-                else:
-                    # 如果主机ID不存在，添加未知状态
-                    status = {
-                        'hostname': f'主机{board_id}',
-                        'zhujiid': board_id,
-                        'sensorCount': 0,
-                        'faultCount': 0,
-                        'alertCount': 0,
-                        'alertLevel': 0,
-                        'inputs': [False] * 8,
-                        'outputs': [False] * 8,
-                        'outputs_lock': [False] * 8,
-                        'status': '未知'
-                    }
-                    status_list.append(status)
+                return [self._build_mainboard_status(main_board_id, board)]
+            return [{
+                'hostname': f'主机{main_board_id}',
+                'zhujiid': main_board_id,
+                'sensorCount': 0,
+                'faultCount': 0,
+                'alertCount': 0,
+                'alertLevel': 0,
+                'inputs': [False] * 8,
+                'outputs': [False] * 8,
+                'is_auto_mode': True,
+                'status': '未知',
+            }]
 
-            # 修改过滤逻辑：只显示非未知状态的主机
-            filtered_status_list = [
-                status for status in status_list 
-                if status['status'] != '未知'
-            ]
-            
-            # 确保按主机ID排序
-            filtered_status_list.sort(key=lambda x: x['zhujiid'])
-            # print(filtered_status_list)
-            return filtered_status_list
+        status_list = []
+        for board_id, mb in self.main_boards.items():
+            board = mb['board']
+            # 从未接入过的不进控制系统列表；接入过的（含离线）一律保留
+            if not board.ever_seen:
+                continue
+            status_list.append(self._build_mainboard_status(board_id, board))
+
+        status_list.sort(key=lambda x: x['zhujiid'])
+        return status_list
 
     def is_board_online(self, board):
-        """检查主板是否在线"""
-        current_time = time.time()
-        return (current_time - board.last_update_time) <= 10  # 10秒内有数据更新则认为在线
+        """检查主板是否在线；从未收到帧视为离线。"""
+        if not board.last_update_time or board.last_update_time <= 0:
+            return False
+        return (time.time() - board.last_update_time) <= 10
     
     def get_history(self, main_board_id, limit=50):
-        mb = self.main_boards.get(main_board_id)
-        if not mb:
-            return []
-        return mb['history'].get_records(limit)
+        with self._lock:
+            mb = self.main_boards.get(main_board_id)
+            if not mb:
+                return []
+            return list(mb['history'].get_records(limit))
     
     def load_history_from_file(self, filepath=None):
         """
         启动时恢复历史：从 history.json 读出每个主机的 records，塞回 History_data.records
         文件格式：{"1":[rec,...], "2":[rec,...]}
         """
-        import os, json
-
         path = filepath or self.history_file
         if not os.path.exists(path):
             return
@@ -827,40 +948,48 @@ class DataStorage:
             if not isinstance(obj, dict):
                 return
 
-            for k, records in obj.items():
-                try:
-                    main_id = int(k)
-                except:
-                    continue
-                if not isinstance(records, list):
-                    continue
-
-                # 确保主板结构存在
-                if main_id not in self.main_boards:
-                    self.main_boards[main_id] = {
-                        'board': MainBoard(),
-                        'subboards': {},
-                        'detectors': {},
-                        'history': History_data(),
-                        'active_faults': {},   # 当前故障、警报
-                    }
-
-                # 直接恢复 records
-                self.main_boards[main_id]['history'].records = records
+            with self._lock:
+                for k, records in obj.items():
+                    try:
+                        main_id = int(k)
+                    except Exception:
+                        continue
+                    if not isinstance(records, list):
+                        continue
+                    mb = self._ensure_main_board(main_id)
+                    mb['history'].records = list(records)
+                    # 有历史 = 接入过，列表保留；本会话未见帧 → 显示离线
+                    mb['board'].ever_seen = True
+                    mb['board'].last_update_time = 0.0
 
         except Exception as e:
             print(f"[HISTORY] load_history_from_file failed: {e}")
 
+    def mark_all_boards_offline(self):
+        """断开 CAN：全部标离线，但保留 ever_seen，控制系统列表不清空。"""
+        with self._lock:
+            for mb in self.main_boards.values():
+                mb['board'].last_update_time = 0.0
+
+    # 兼容旧名
+    def mark_all_boards_unseen(self):
+        self.mark_all_boards_offline()
+
     def mark_history_dirty(self):
-        self._history_dirty = True
+        with self._lock:
+            self._history_dirty = True
 
     def flush_history_to_file(self, filepath=None, min_interval_sec=1.0):
         """
         把所有主机的历史 records 落盘到 history.json
         - min_interval_sec 用于限速，避免每帧都写盘
+        - 先写临时文件再 os.replace，避免截断写中途掉电留下半截 JSON
         """
-        import json, time
+        with self._lock:
+            self._flush_history_to_file_locked(filepath, min_interval_sec)
 
+    def _flush_history_to_file_locked(self, filepath=None, min_interval_sec=1.0):
+        """调用方须已持有 self._lock（或经 flush_history_to_file 进入）。"""
         if not self._history_dirty:
             return
 
@@ -869,22 +998,30 @@ class DataStorage:
             return
 
         path = filepath or self.history_file
+        out = {}
+        for main_id, mb in self.main_boards.items():
+            hist = mb.get("history")
+            if hist is None:
+                continue
+            out[str(main_id)] = list(hist.records)
 
+        tmp_path = f"{path}.tmp"
         try:
-            out = {}
-            for main_id, mb in self.main_boards.items():
-                hist = mb.get("history")
-                if hist is None:
-                    continue
-                # key 用字符串，便于 JSON
-                out[str(main_id)] = hist.records
-
-            with open(path, "w", encoding="utf-8") as f:
+            parent = os.path.dirname(os.path.abspath(path))
+            if parent:
+                os.makedirs(parent, exist_ok=True)
+            with open(tmp_path, "w", encoding="utf-8") as f:
                 json.dump(out, f, ensure_ascii=False, indent=2)
-
+                f.flush()
+                os.fsync(f.fileno())
+            os.replace(tmp_path, path)
             self._history_dirty = False
             self._history_last_flush = now
-
         except Exception as e:
+            try:
+                if os.path.exists(tmp_path):
+                    os.remove(tmp_path)
+            except OSError:
+                pass
             print(f"[HISTORY] flush_history_to_file failed: {e}")
    

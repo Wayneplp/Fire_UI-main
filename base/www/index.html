@@ -4,7 +4,7 @@
 <head>
     <meta charset="UTF-8">
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
-    <title>Document</title>
+    <title>火灾监控系统</title>
     <script src="./lib/vue.js"></script>
     <script src="./lib/element-plus.js"></script>
     <link rel="stylesheet" href="lib/element-plus.css">
@@ -166,7 +166,7 @@
         
         <!--------------------------------------- 主页头板块 --------------->
         <div class="header">
-            <div class="btn-left">搜索主机</div>
+            <div class="btn-left" @click="searchHosts" style="cursor: pointer;">搜索主机</div>
             <div class="center">
                 百安消防主站控制系统
             </div>

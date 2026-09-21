@@ -1,203 +1,301 @@
-// 直接启html页面的效果
-// 模拟 pywebview.api 接口
-window.pywebview = {
-    api: {
-        // 模拟搜索串口
-        search_serial_ports: async function() {
-            console.log('浏览器模式：模拟搜索串口');
-            return {
-                'COM1': '模拟串口1',
-                'COM2': '模拟串口2'
-            };
-        },
-        
-        // 模拟连接串口
-        connect_serial_port: async function() {
-            console.log('浏览器模式：模拟连接串口');
-            return { status: 'Connected' };
-        },
-        
-        // 模拟断开连接
-        disconnect_serial_port: async function() {
-            console.log('浏览器模式：模拟断开串口');
-            return { status: 'Disconnected' };
-        },
-        
-        // 模拟发送数据
-        send_data: async function(data) {
-            console.log('浏览器模式：模拟发送数据', data);
-            return { status: 'Success' };
-        },
-        
-        // 模拟获取所有数据
-		get_all_hosts: async function() {
-			
-			xhr = {};
-			
-			//整体全部主机列表页面虚拟数据
-			xhr.whole = {};
-			
-			
-			xhr.whole.hostStatus = [{},{}];
-			xhr.whole.hostStatus[0].hostname = '主机2';
-			xhr.whole.hostStatus[0].status = '正常';
-			xhr.whole.hostStatus[0].sensorCount = 1;			
-			xhr.whole.hostStatus[0].faultCount = 3;
-			xhr.whole.hostStatus[0].alertCount = 2;
-			xhr.whole.hostStatus[0].alertLevel = 1;	
-			
-			xhr.whole.hostStatus[1].hostname = '主机3';
-			xhr.whole.hostStatus[1].status = '火警';
-			xhr.whole.hostStatus[1].sensorCount = 1;			
-			xhr.whole.hostStatus[1].faultCount = 3;
-			xhr.whole.hostStatus[1].alertCount = 2;
-			xhr.whole.hostStatus[1].alertLevel = 1;					
+// 浏览器 file:// 调试用：模拟 window.pywebview.api，形状对齐 can_init.Can_Api
+(function () {
+	"use strict";
 
+	var connected = false;
+	var pcanInfo = {
+		Device_name: "PEAK-System PCAN USB (mock)",
+		Channel: "PCAN_USBBUS1",
+		Interface: "pcan",
+	};
 
-			xhr.whole.hostProblems = [{}];
-			xhr.whole.hostProblems[0].hostname = '主机1';
-			xhr.whole.hostProblems[0].problem = '火警';
+	// 内存态：模拟自动/手动，便于控制面板联调
+	var mockAutoModeByHost = { 1: true, 2: false };
+	var mockHistoryByHost = {
+		1: [
+			{
+				time: Date.now() / 1000 - 60,
+				type: 3,
+				id: 1,
+				param0: 2,
+				param1: 6,
+				level: "info",
+				message: "自动模式",
+				raw: [2, 6, 1, 3, 0, 0, 0, 0],
+			},
+		],
+		2: [],
+	};
 
-			console.log(111,xhr.whole);
+	function bool8(pattern) {
+		return pattern.map(function (x) {
+			return !!x;
+		});
+	}
 
-			return xhr.whole;
+	function hostRow(id, status, opts) {
+		opts = opts || {};
+		return {
+			hostname: "主机" + id,
+			zhujiid: id,
+			sensorCount: opts.sensorCount != null ? opts.sensorCount : 2,
+			faultCount: opts.faultCount != null ? opts.faultCount : 0,
+			alertCount: opts.alertCount != null ? opts.alertCount : 0,
+			alertLevel: opts.alertLevel != null ? opts.alertLevel : 0,
+			inputs: bool8([0, 1, 0, 0, 0, 0, 0, 0]),
+			outputs: bool8([1, 0, 0, 0, 0, 0, 0, 0]),
+			is_auto_mode: mockAutoModeByHost[id] !== false,
+			status: status,
+		};
+	}
+
+	window.pywebview = {
+		api: {
+			search_serial_ports: async function () {
+				console.log("浏览器模式：search_serial_ports");
+				return Object.assign({}, pcanInfo);
+			},
+
+			connect_serial_port: async function (port_name) {
+				console.log("浏览器模式：connect_serial_port", port_name);
+				connected = true;
+				return {
+					status: "Connected",
+					pcan_info: Object.assign({}, pcanInfo),
+					is_connected: true,
+					error: null,
+				};
+			},
+
+			disconnect_serial_port: async function () {
+				console.log("浏览器模式：disconnect_serial_port");
+				connected = false;
+				return {
+					status: "Disconnected",
+					is_connected: false,
+					current_port: null,
+				};
+			},
+
+			get_connection_status: async function () {
+				return {
+					is_connected: connected,
+					pcan_info: connected ? Object.assign({}, pcanInfo) : {},
+				};
+			},
+
+			get_all_hosts: async function () {
+				// 曾接入主机始终返回；未连接时标离线并进故障栏
+				var hostStatus = connected
+					? [
+							hostRow(1, "正常", {
+								sensorCount: 2,
+								faultCount: 0,
+								alertCount: 0,
+								alertLevel: 0,
+							}),
+							hostRow(2, "异常", {
+								sensorCount: 1,
+								faultCount: 1,
+								alertCount: 0,
+								alertLevel: 0,
+							}),
+						]
+					: [
+							hostRow(1, "离线", {
+								sensorCount: 2,
+								faultCount: 1,
+								alertCount: 0,
+								alertLevel: 0,
+							}),
+							hostRow(2, "离线", {
+								sensorCount: 1,
+								faultCount: 2,
+								alertCount: 0,
+								alertLevel: 0,
+							}),
+						];
+				var hostProblems = [];
+				hostStatus.forEach(function (h) {
+					if (h.status === "离线") {
+						hostProblems.push(
+							Object.assign({}, h, {
+								problem: "主板离线",
+								severity: "fault",
+							})
+						);
+					} else if (h.faultCount > 0 || h.alertCount > 0 || h.alertLevel > 0) {
+						hostProblems.push(
+							Object.assign({}, h, {
+								problem: "出现" + h.faultCount + "个故障",
+								severity: "fault",
+							})
+						);
+					}
+				});
+				return { hostStatus: hostStatus, hostProblems: hostProblems };
+			},
+
+			get_host_data: async function (hid) {
+				hid = Number(hid);
+				if (!Number.isFinite(hid)) {
+					return {};
+				}
+				var isAuto = mockAutoModeByHost[hid] !== false;
+				var offline = !connected;
+				var faults =
+					hid === 2
+						? [{ name: "故障", description: "探测器1号离线" }]
+						: [];
+				if (offline) {
+					faults = [{ name: "故障", description: "主板离线" }].concat(faults);
+				}
+				return {
+					selectedHostInfo: {
+						onlineSensors: offline ? 0 : 2,
+						problemCount: faults.length,
+						alertLevel: 0,
+					},
+					detectors: [
+						{
+							hostname: "主机" + hid,
+							zhujiid: hid,
+							detectorId: "1",
+							signalStrength: 10,
+							faultStatus: 0,
+							alarmLevel: 0,
+							coAlarmLevel: 0,
+							smokeAlarmLevel: 0,
+							tempAlarmLevel: 0,
+							vocAlarmLevel: 0,
+							hydrogenAlarmLevel: 0,
+							sensorEnable: 1,
+							vocEnable: 1,
+							temperature: "25℃",
+							co: "0.1ppm",
+							smoke: "0.002dbm",
+							voc: "30ppm",
+							hydrogen: "0ppm",
+							tempRiseAlarm: 0,
+							tempExceedAlarm: 0,
+							smokeDetected: 0,
+							smokeExceedAlarm: 0,
+							coRiseAlarm: 0,
+							coExceedAlarm: 0,
+							h2RiseAlarm: 0,
+							h2ExceedAlarm: 0,
+							vocRiseAlarm: 0,
+							vocExceedAlarm: 0,
+							name: "探测器1",
+							signal: "10",
+						},
+					],
+					subboards: [
+						{
+							hostname: "主机" + hid,
+							zhujiid: hid,
+							subboardId: "1",
+							signalStrength: 80,
+							outputs: [true, false],
+							inputs: [true, false, true],
+							id: "分区控制器1",
+							signal: "80",
+						},
+					],
+					currentHostFaults: faults,
+					outputsStatus: bool8([1, 0, 0, 0, 0, 0, 0, 0]),
+					isAutoMode: isAuto,
+					inputsStatus: bool8([0, 1, 0, 0, 0, 0, 0, 0]),
+				};
+			},
+
+			send_host_control: async function (hostid, command, param1, param2) {
+				console.log("浏览器模式：send_host_control", {
+					hostid: hostid,
+					command: command,
+					param1: param1,
+					param2: param2,
+				});
+				hostid = Number(hostid);
+				command = String(command || "").toLowerCase();
+				if (command === "auto") {
+					mockAutoModeByHost[hostid] = true;
+				} else if (command === "manual") {
+					mockAutoModeByHost[hostid] = false;
+				}
+				if (
+					command === "auto" ||
+					command === "manual" ||
+					command === "fire_on" ||
+					command === "fire_off"
+				) {
+					if (!mockHistoryByHost[hostid]) {
+						mockHistoryByHost[hostid] = [];
+					}
+					var msg =
+						command === "auto"
+							? "自动模式"
+							: command === "manual"
+								? "手动模式"
+								: command === "fire_on"
+									? "灭火器开启"
+									: "灭火器关闭";
+					mockHistoryByHost[hostid].push({
+						time: Date.now() / 1000,
+						type: 3,
+						id: command === "auto" ? 1 : 0,
+						param0: command.indexOf("fire") === 0 ? 3 : 2,
+						param1: command === "fire_on" ? 1 : command === "fire_off" ? 0 : 6,
+						level: "info",
+						message: msg,
+						raw: [0, 0, 0, 3, 0, 0, 0, 0],
+					});
+				}
+				return { status: "success" };
+			},
+
+			get_history: async function (main_board_id, limit) {
+				limit = limit || 50;
+				var list = mockHistoryByHost[Number(main_board_id)] || [];
+				return list.slice(-limit);
+			},
+
+			load_history_file: async function (main_board_id, limit) {
+				return window.pywebview.api.get_history(main_board_id, limit || 200);
+			},
+
+			save_history_file: async function (main_board_id, records) {
+				mockHistoryByHost[Number(main_board_id)] = Array.isArray(records)
+					? records.slice()
+					: [];
+				return { status: "success" };
+			},
+
+			save_notes: async function (title, content) {
+				window.__mockNotes = { title: title || "", content: content || "" };
+				return { status: "success" };
+			},
+
+			get_notes: async function () {
+				return window.__mockNotes || { title: "", content: "" };
+			},
+
+			get_latest_frame: async function () {
+				if (!connected) {
+					return { has_frame: false, frame: null };
+				}
+				return {
+					has_frame: true,
+					frame: {
+						frame_type: 1,
+						main_board_id: 1,
+						sub_board_id: 0,
+						data: [2, 1, 0, 0, 0, 1, 2, 1],
+					},
+				};
+			},
 		},
-		
-		get_host_data: async function(hid) {
-			
-			xhr = {};
-			
-			//某个特定主机数据
-			xhr.host = {};
-			
-			xhr.host.selectedHostInfo = [{}];
-			xhr.host.selectedHostInfo[0].onlineSensors = 3;
-			xhr.host.selectedHostInfo[0].problemCount = 2;
-			xhr.host.selectedHostInfo[0].alertLevel = 1;			
-			
-			xhr.host.detectors = [{}];
-			xhr.host.detectors[0].name = '探测器1';
-			xhr.host.detectors[0].signal = '10%';
-			xhr.host.detectors[0].temperature = 0;
-			xhr.host.detectors[0].co = 0.1;
-			xhr.host.detectors[0].smoke = 2;
-			xhr.host.detectors[0].voc = 3;
-			xhr.host.detectors[0].hydrogen = 55;
+	};
 
-			
-
-
-			xhr.host.subboards = [{}];
-			xhr.host.subboards[0] = {};
-			xhr.host.subboards[0].id = '子板1';
-			xhr.host.subboards[0].signalStrength = 80;				
-			xhr.host.subboards[0].outputs = [1,0];
-			xhr.host.subboards[0].inputs = [1,0,1];
-			
-			xhr.host.currentHostFaults = [{}];
-			xhr.host.currentHostFaults[0] = {};
-			xhr.host.currentHostFaults[0].name = '探测器2';
-			xhr.host.currentHostFaults[0].description = '警报级别1';		
-
-			xhr.host.outputsStatus = [1,0,0,1,1,0,0,1];
-			xhr.host.dcControlStatus = [1,0,0,1,1,0,0,1];
-			xhr.host.inputsStatus = [1,0,0,1,1,0,0,1];	
-
-			return xhr.host;
-		},
-		
-        get_all_data: async function() {
-			
-			xhr = {};
-			
-			
-			//整体全部主机列表页面虚拟数据
-			xhr.whole = {};
-			
-			
-			xhr.whole.hostStatus = [{},{}];
-			xhr.whole.hostStatus[0].hostname = '主机2';
-			xhr.whole.hostStatus[0].status = '正常';
-			xhr.whole.hostStatus[0].sensorCount = 1;			
-			xhr.whole.hostStatus[0].faultCount = 3;
-			xhr.whole.hostStatus[0].alertCount = 2;
-			xhr.whole.hostStatus[0].alertLevel = 1;	
-			
-			xhr.whole.hostStatus[1].hostname = '主机3';
-			xhr.whole.hostStatus[1].status = '火警';
-			xhr.whole.hostStatus[1].sensorCount = 1;			
-			xhr.whole.hostStatus[1].faultCount = 3;
-			xhr.whole.hostStatus[1].alertCount = 2;
-			xhr.whole.hostStatus[1].alertLevel = 1;					
-
-
-			xhr.whole.hostProblems = [{}];
-			xhr.whole.hostProblems[0].hostname = '主机1';
-			xhr.whole.hostProblems[0].problem = '火警';
-			
-			
-			//某个特定主机数据
-			xhr.host = {};
-			
-			xhr.host.selectedHostInfo = [{}];
-			xhr.host.selectedHostInfo[0].onlineSensors = 3;
-			xhr.host.selectedHostInfo[0].problemCount = 2;
-			xhr.host.selectedHostInfo[0].alertLevel = 1;			
-			
-			xhr.host.detectors = [{}];
-			xhr.host.detectors[0].name = '探测器1';
-			xhr.host.detectors[0].signal = '10%';
-			xhr.host.detectors[0].temperature = 0;
-			xhr.host.detectors[0].co = 0.1;
-			xhr.host.detectors[0].smoke = 2;
-			xhr.host.detectors[0].voc = 3;
-			xhr.host.detectors[0].hydrogen = 55;
-			xhr.host.detectors[0].name = '探测器1';
-			xhr.host.detectors[0].signal = '10%';
-			xhr.host.detectors[0].temperature = 0;
-			xhr.host.detectors[0].co = 0.1;
-			xhr.host.detectors[0].smoke = 2;
-			xhr.host.detectors[0].voc = 3;
-			xhr.host.detectors[0].hydrogen = 55;				
-			
-			xhr.host.subboards = [{}];
-			xhr.host.subboards[0] = {};
-			xhr.host.subboards[0].id = '子板1';
-			xhr.host.subboards[0].signalStrength = 80;				
-			xhr.host.subboards[0].outputs = [1,0];
-			xhr.host.subboards[0].inputs = [1,0,1];
-			
-			xhr.host.currentHostFaults = [{}];
-			xhr.host.currentHostFaults[0] = {};
-			xhr.host.currentHostFaults[0].name = '探测器2';
-			xhr.host.currentHostFaults[0].description = '警报级别1';		
-
-			xhr.host.outputsStatus = [1,0,0,1,1,0,0,1];
-			xhr.host.dcControlStatus = [1,0,0,1,1,0,0,1];
-			xhr.host.inputsStatus = [1,0,0,1,1,0,0,1];
-					
-			
-            return xhr;
-        },
-        
-        // 模拟日志操作
-        log_action: async function(message) {
-            console.log('浏览器模式:', message);
-            return { status: 'Success' };
-        },
-
-        send_host_control: async function(hostid, command, param1 = 0, param2 = 0) {
-            console.log('浏览器模式：主机控制', { hostid, command, param1, param2 });
-            return { status: 'success' };
-        },
-
-        control_dc: async function(hostid, switch_number, status) {
-            console.log('浏览器模式：control_dc', { hostid, switch_number, status });
-            return { status: 'success' };
-        },
-
-        get_connection_status: async function() {
-            return { is_connected: false, pcan_info: {} };
-        }
-    }
-}; 
+	console.log("browser-api.js：已注入 mock pywebview.api（形状对齐 Can_Api）");
+})();

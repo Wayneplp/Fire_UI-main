@@ -1,45 +1,34 @@
 # API.md — PyWebView 后端接口文档（供前端对接）
 
-> 适用范围：本项目采用 **pywebview** 将 Python 后端对象暴露为 `window.pywebview.api`，前端通过 `await window.pywebview.api.xxx()` 调用后端方法获取数据或下发控制指令。  
-> 说明：本文档依据当前仓库内 `can_init.py / data_storage.py / index.js` 的实现整理。
+> 适用范围：本项目采用 **pywebview** 将 Python 后端对象暴露为 `window.pywebview.api`，前端通过 `await window.pywebview.api.xxx()` 调用。  
+> 依据：当前仓库 `can_init.py` / `data_storage.py` / `base/www/index.js`（2026-09 修订）。
 
 ---
 
 ## 1. 调用约定
 
-- **调用入口**：`window.pywebview.api`
-- **调用方式**：所有接口均为异步 Promise（前端需 `await`）
-- **返回类型**：Python 的 `dict / list` 会被自动序列化为 JS Object / Array
-- **错误处理**：多数接口以 `{"status": "success"}` / `{"status":"error","message":"..."}` 表示结果；个别接口存在成功状态字符串不一致，见“附录 A：对接风险点”。
-
-示例：
+- **入口**：`window.pywebview.api`
+- **方式**：异步 Promise，前端需 `await`
+- **序列化**：Python `dict` / `list` → JS Object / Array
+- **曾接入主机**：收到过 CAN 帧或从 `history.json` 恢复的主机会保留在列表中；离线不删除。未连接 PCAN 时 `get_all_hosts()` 仍返回这些主机（`status: 离线`），并在故障栏显示「主板离线」。
+- **进详情控制/下发**：需确认 `get_connection_status().is_connected`（查看离线主机详情允许未连接）
 
 ```js
 const api = window.pywebview.api;
-
-// 搜索 PCAN
 const info = await api.search_serial_ports();
-
-// 连接
-const res = await api.connect_serial_port(selectedPort);
-
-// 拉取主机列表
+const res = await api.connect_serial_port();
 const data = await api.get_all_hosts();
 ```
 
 ---
 
-## 2. 连接与设备相关接口
+## 2. 连接与设备
 
-### 2.1 搜索设备（PCAN）
+### 2.1 `search_serial_ports()`
 
-**方法名**：`search_serial_ports()`
+**参数**：无  
 
-**参数**：无
-
-**返回**：
-
-- 成功（检测到 PCAN）：
+**返回**：检测到 PCAN 时为设备信息对象；未检测到为 `{}`。
 
 ```json
 {
@@ -49,52 +38,26 @@ const data = await api.get_all_hosts();
 }
 ```
 
-- 未检测到设备：返回空对象 `{}`
+> 多台 PCAN 时选用第一台，并在返回里带 `warning` 提示（不再抛错崩进程）。
 
-**前端用途**：用于下拉框展示可用设备信息（通常以 `Device_name` 作为显示字段）。
+### 2.2 `connect_serial_port(port_name=None)`
 
----
+**参数**：`port_name` 可选，CAN 场景下通常忽略。  
 
-### 2.2 连接 PCAN
-
-**方法名**：`connect_serial_port(port_name=None)`
-
-**参数**：
-- `port_name`：string，可选（当前实现为兼容前端传参，CAN 情况下通常不会真正依赖该值）
-
-**返回**：
-
-- 成功：
+**成功**：
 
 ```json
 {
   "status": "Connected",
-  "pcan_info": {
-    "Device_name": "PEAK-System PCAN USB",
-    "Channel": "PCAN_USBBUS1",
-    "Interface": "pcan"
-  }
+  "pcan_info": { "Device_name": "...", "Channel": "...", "Interface": "pcan" },
+  "is_connected": true,
+  "error": null
 }
 ```
 
-- 失败：
+**失败**：`status` 为 `"Error"`，可能带 `error` 字段；`is_connected` 为 `false`。
 
-```json
-{
-  "status": "Error",
-  "pcan_info": {}
-}
-```
-
----
-
-### 2.3 断开连接
-
-**方法名**：`disconnect_serial_port()`
-
-**参数**：无
-
-**返回**：
+### 2.3 `disconnect_serial_port()`
 
 ```json
 {
@@ -104,38 +67,25 @@ const data = await api.get_all_hosts();
 }
 ```
 
----
+断开后会清除本会话主机「在线痕迹」，列表不再展示仅来自历史文件的幽灵主机。
 
-### 2.4 获取连接状态
-
-**方法名**：`get_connection_status()`
-
-**参数**：无
-
-**返回**：
+### 2.4 `get_connection_status()`
 
 ```json
 {
   "is_connected": true,
-  "pcan_info": {
-    "Device_name": "PEAK-System PCAN USB",
-    "Channel": "PCAN_USBBUS1",
-    "Interface": "pcan"
-  }
+  "pcan_info": { "Device_name": "...", "Channel": "...", "Interface": "pcan" }
 }
 ```
 
 ---
 
-## 3. 主机列表页接口
+## 3. 主机列表
 
-### 3.1 获取所有主机列表 + 异常主机问题列表
+### 3.1 `get_all_hosts()`
 
-**方法名**：`get_all_hosts()`
-
-**参数**：无
-
-**返回**：
+**返回**：曾接入过的主机（本会话收过帧，或从历史恢复并标记 `ever_seen`）。离线不从列表删除。  
+**未连接 PCAN**：同样返回这些主机，`status` 为 `离线`，并进入 `hostProblems`（问题描述含「主板离线」）。
 
 ```json
 {
@@ -149,7 +99,7 @@ const data = await api.get_all_hosts();
       "alertLevel": 3,
       "inputs": [false, true, false, false, false, false, false, false],
       "outputs": [true, false, false, false, false, false, false, false],
-      "outputs_lock": [true, true, true, true, true, true, true, true],
+      "is_auto_mode": true,
       "status": "火警"
     }
   ],
@@ -157,14 +107,6 @@ const data = await api.get_all_hosts();
     {
       "hostname": "主机1",
       "zhujiid": 1,
-      "sensorCount": 12,
-      "faultCount": 1,
-      "alertCount": 2,
-      "alertLevel": 3,
-      "inputs": [...],
-      "outputs": [...],
-      "outputs_lock": [...],
-      "status": "火警",
       "problem": "最高警报级别3；出现2个警报；出现1个故障",
       "severity": "alert"
     }
@@ -172,38 +114,27 @@ const data = await api.get_all_hosts();
 }
 ```
 
-**字段说明（hostStatus 单条）**：
+| 字段 | 说明 |
+|------|------|
+| `zhujiid` | 主机 ID（进详情请用此字段，勿从 hostname 抠数字） |
+| `faultCount` / `alertCount` | 来自 `active_faults` 统计（0x10 当前故障表），不是单纯抄 `0x01` 字节 |
+| `is_auto_mode` | 整机自动/手动；来自 **0x01 Data[7]**（MCU `get_auto_mode_signal`） |
+| `status` | `正常` / `异常` / `火警` / `离线`（约 10 秒无任意该机帧则离线） |
+| ~~`outputs_lock`~~ | **已废弃**，勿再使用 |
 
-| 字段 | 类型 | 说明 |
-|---|---:|---|
-| hostname | string | 显示用名称，如“主机12” |
-| zhujiid | number | 主机 ID（1~200） |
-| sensorCount | number | 在线探测器数量（主板上报） |
-| faultCount | number | 故障数量（主板上报） |
-| alertCount | number | 警报数量（主板上报） |
-| alertLevel | number | 最高警报等级（主板上报） |
-| inputs | boolean[8] | 8 路输入状态 |
-| outputs | boolean[8] | 8 路输出状态 |
-| outputs_lock | boolean[8] | 8 路输出锁/模式（常用于自动/手动判断） |
-| status | string | `正常/异常/火警/离线/未知`（由后端推导） |
-
-**字段说明（hostProblems 单条）**：
-- 在 hostStatus 基础上，补充：
-  - `problem`：组合文字描述
-  - `severity`：`alert`（存在警报）或 `fault`（仅故障）
+进详情 URL 推荐：`detail.html?hid=<zhujiid>`。
 
 ---
 
-## 4. 主机详情页接口
+## 4. 主机详情
 
-### 4.1 获取指定主机详情
+### 4.1 `get_host_data(hid)`
 
-**方法名**：`get_host_data(hid)`
+**参数**：`hid` 主机 ID。  
 
-**参数**：
-- `hid`：number，主机 ID（如 1）
+**主机不存在 / 尚无有效主板数据**：返回 `{}`（前端勿解包 `selectedHostInfo` 等字段）。
 
-**返回**：
+**正常**（节选）：
 
 ```json
 {
@@ -212,210 +143,120 @@ const data = await api.get_all_hosts();
     "problemCount": 3,
     "alertLevel": 2
   },
-  "detectors": [
-    {
-      "hostname": "主机1",
-      "zhujiid": 1,
-      "detectorId": "1",
-      "signalStrength": 8,
-      "faultStatus": 0,
-      "alarmLevel": 0,
-      "coAlarmLevel": 0,
-      "smokeAlarmLevel": 0,
-      "tempAlarmLevel": 0,
-      "vocAlarmLevel": 0,
-      "hydrogenAlarmLevel": 0,
-      "sensorEnable": 1,
-      "vocEnable": 1,
-      "temperature": "25℃",
-      "co": "1.2ppm",
-      "smoke": "0.010dbm",
-      "voc": "10ppm",
-      "hydrogen": "0ppm",
-      "tempRiseAlarm": 0,
-      "tempExceedAlarm": 0,
-      "smokeDetected": 0,
-      "smokeExceedAlarm": 0,
-      "coRiseAlarm": 0,
-      "coExceedAlarm": 0,
-      "h2RiseAlarm": 0,
-      "h2ExceedAlarm": 0,
-      "vocRiseAlarm": 0,
-      "vocExceedAlarm": 0,
-      "name": "探测器1",
-      "signal": "80%"
-    }
-  ],
-  "subboards": [
-    {
-      "hostname": "主机1",
-      "zhujiid": 1,
-      "subboardId": "1",
-      "signalStrength": 8,
-      "outputs": [true, false],
-      "inputs": [false, true, false],
-      "id": "分区控制器1",
-      "signal": "80%"
-    }
-  ],
+  "detectors": [ { "detectorId": "...", "name": "探测器1", "temperature": "25℃", "...": "..." } ],
+  "subboards": [ { "subboardId": "...", "id": "分区控制器1", "outputs": [true, false], "inputs": [false, true, false] } ],
   "currentHostFaults": [
-    { "name": "探测器1", "description": "温度超标警报" }
+    { "name": "故障", "description": "探测器3号离线" }
   ],
-  "outputsStatus": [true, false, ...],
-  "outputslockStatus": [true, true, ...],
-  "dcControlStatus": [true, false, ...],
-  "inputsStatus": [false, true, ...]
+  "outputsStatus": [true, false, false, false, false, false, false, false],
+  "isAutoMode": true,
+  "inputsStatus": [false, true, false, false, false, false, false, false]
 }
 ```
 
-**字段说明（selectedHostInfo）**：
-- `onlineSensors`：在线探测器数量（detectors 列表中信号强度 > 0 的数量）
-- `problemCount`：当前主机故障/告警项总数（由后端汇总）
-- `alertLevel`：主机最高警报等级
-
-**字段说明（detectors）**：
-- `detectorId`：探测器编号（字符串）
-- `signalStrength`：信号强度（0~?）
-- `faultStatus / alarmLevel / ...`：探测器故障与各类告警等级
-- `temperature / co / smoke / voc / hydrogen`：后端格式化后的展示字符串（带单位）
-- `tempRiseAlarm / tempExceedAlarm / ...`：按位或按字段拆出的细分告警标志位
-- `name`：前端展示名（如“探测器1”）
-- `signal`：信号百分比字符串（如“80%”）
-
-**字段说明（subboards）**：
-- `subboardId`：子板编号
-- `outputs`：2 路输出
-- `inputs`：3 路输入
-- `id`：展示名（如“分区控制器1”）
+| 字段 | 说明 |
+|------|------|
+| `isAutoMode` | 布尔；对应 `0x01 Data[7]` |
+| `currentHostFaults` | `active_faults`（0x10）与探测器现场故障合并去重后的列表 |
+| `outputsStatus` | 主板 `outputs`（`0x01 Data[5]`） |
+| `inputsStatus` | 主板 `inputs`（`0x01 Data[6]`） |
+| ~~`outputslockStatus`~~ / ~~`dcControlStatus`~~ | **已删除** |
 
 ---
 
-## 5. 控制相关接口
+## 5. 控制
 
-### 5.1 控制主机输出/模式
+### 5.1 `send_host_control(hostid, command, param1=0, param2=0)`（控制面板唯一接口）
 
-**方法名**：`control_dc(hostid, switch_number, status)`
+按 STM32 网页 CAN 协议下发（扩展 ID：`msg_type | board_id | 0xF5 | 0`）。
 
-**参数**：
-- `hostid`：number，主机 ID
-- `switch_number`：number  
-  - `1~8`：对应 8 路输出（后端会转为 0~7 写入 CAN data[3]）
-  - `9`：自动/手动模式切换（后端发送另一种 CAN 数据格式）
-- `status`：boolean，目标状态  
-  - `true`：开 / 自动  
-  - `false`：关 / 手动
+| command | CAN 含义 |
+|---------|----------|
+| `manual` | msg_type `0x02`，Data=`[0x00, ...]` 手动 |
+| `auto` | msg_type `0x02`，Data=`[0x01, ...]` 自动 |
+| `fire_on` | msg_type `0x02`，Data=`[0x02, param1]` 灭火开 |
+| `fire_off` | msg_type `0x02`，Data=`[0x03, param1]` 灭火关 |
+| `reset` | msg_type `0x02`，Data=`[0x06, ...]` 复位 |
+| `lock` | msg_type `0x00` 锁控制（协议保留，当前 UI 未用） |
+| `trigger` | msg_type `0x01` 网页触发 |
 
-**返回（期望）**：
+成功：`{"status":"success"}`；失败：`{"status":"error","message":"..."}`。
 
-- 成功：
-```json
-{ "status": "success" }
-```
+> 说明：MCU 侧 `web_signal_fire` 目前是**单一总开关**；`param1` 区分灭火器 1/2 在收包逻辑中可能未使用。自动/手动成功后会乐观更新内存中的 `is_auto_mode`；历史以 MCU `0x10` 为准，上位机对 auto/manual/fire 会短时补写并去重。
 
-- 失败：
-```json
-{ "status": "error", "message": "..." }
-```
+~~旧接口 `control_dc`（8 路 IO 面板）已删除，请勿再调用。~~
 
 ---
 
-## 6. 笔记相关接口（如页面使用）
+## 6. 历史记录
 
-### 6.1 保存笔记
+### 6.1 `get_history(main_board_id, limit=50)`
 
-**方法名**：`save_notes(title, content)`
+返回该主机内存中最近 `limit` 条历史（来自 CAN **0x10** 与网页控制补写）。  
+前端应**只读展示**，不要再周期性 `save_history_file` 整表回写。
 
-**参数**：
-- `title`：string
-- `content`：string
+### 6.2 `load_history_file(main_board_id, limit=200)`
 
-**返回**：
-- 成功：`{"status":"success"}`
-- 失败：`{"status":"error","message":"..."}`
+兼容旧前端：等价于从内存 `get_history`（历史已由后端统一管理并落盘）。
+
+### 6.3 `save_history_file(main_board_id, records)`
+
+兼容旧前端整表覆盖；**不推荐**新逻辑使用。落盘为原子写（先 `.tmp` 再 `os.replace`）。
+
+磁盘文件：`data/history.json`，格式 `{ "1": [ {...}, ... ], "2": [ ... ] }`。
 
 ---
 
-### 6.2 获取笔记
+## 7. 笔记
 
-**方法名**：`get_notes()`
+### 7.1 `save_notes(title, content)` → `{"status":"success"}` / error  
 
-**参数**：无
+### 7.2 `get_notes()` → `{ "title": "...", "content": "..." }`
 
-**返回**：
+---
+
+## 8. 调试
+
+### 8.1 `get_latest_frame()`
+
+从内部队列取一帧已解析 CAN：
 
 ```json
-{ "title": "...", "content": "..." }
+{ "has_frame": true, "frame": { "frame_type": 1, "main_board_id": 5, "sub_board_id": 0, "data": [0,1,2,3,4,5,6,7] } }
 ```
 
----
-
-## 7. 调试/数据流接口（可选）
-
-### 7.1 获取最新一帧解析后的 CAN 数据（出队）
-
-**方法名**：`get_latest_frame()`
-
-**参数**：无
-
-**返回**：
-
-- 队列有数据：
-```json
-{
-  "has_frame": true,
-  "frame": {
-    "frame_type": 1,
-    "main_board_id": 5,
-    "sub_board_id": 1,
-    "data": [0,1,2,3,4,5,6,7]
-  }
-}
-```
-
-- 队列为空：
-```json
-{ "has_frame": false, "frame": null }
-```
+或 `{ "has_frame": false, "frame": null }`。
 
 ---
 
-## 8. CAN 帧解析约定（便于前端理解数据来源）
+## 9. CAN 帧约定
 
-后端对 CAN 扩展 ID 做固定拆解，示意如下（仅用于理解）：
+扩展 ID：`cmd | board_id | 0xF5 | ex_id`；仅 `dlc==8` 且非 error/remote。
 
-- `cmd` = (id >> 24) & 0xFF  → 映射为 `frame_type`
-- `board_id` = (id >> 16) & 0xFF → `main_board_id`
-- `fixed` = (id >> 8) & 0xFF → 必须等于 `0xF5`，否则丢弃
-- `ex_id` = id & 0xFF → `sub_board_id`
-- 仅接收 `dlc==8` 且非 error/remote 帧
+| frame_type | 含义 |
+|------------|------|
+| `0x01` | 主板状态：在线数/故障数/警报/IO；**Data[5]=outputs，Data[6]=inputs，Data[7]=自动/手动** |
+| `0x02` | 子板（分区控制器） |
+| `0x03` | 探测器状态 |
+| `0x04` | 探测器数值 |
+| `0x05` | 探测器告警位 |
+| `0x10` | **事件帧**：`fault`/`warning` **先只进** `active_faults`（中间故障栏），**解决后**（复位/恢复/设备重新上线）再写入历史；`info`（消音/模式/灭火器等）仍直接进历史并落盘 |
 
-`frame_type` 与数据模型对应关系：
-- `0x01`：主板状态（在线/故障/警报/IO/锁等）
-- `0x02`：子板状态（信号强度 + 2 输出 + 3 输入）
-- `0x03`：探测器状态（信号/故障/各类告警等级）
-- `0x04`：探测器数值（温度/CO/烟雾/H2/VOC 等原始值）
-- `0x05`：探测器告警（上升/超标等；H2/VOC 采用高4位/低4位拆分）
-- `0x10`：历史数据结构已预留，但当前 `update_data()` 未实现（不会进入 DataStorage）
+任意上述帧都会刷新该主机心跳；约 10 秒无帧则列表判为离线。
 
 ---
 
-## 附录 A：对接风险点（建议尽快统一）
+## 附录 A：对接注意点
 
-1. **control_dc 成功判定不一致**  
-   - `send_control_command()` 成功返回 `"status": "Connected"`  
-   - `control_dc()` 中却按 `"status" == "OK"` 判定成功  
-   - 结果：后端可能误判为失败，前端收到 `{"status":"error"}`  
-   **建议**：统一成功状态为 `"OK"` 或在 `control_dc()` 中兼容 `"Connected"`。
-
-2. **connect_can 失败原因未透传**  
-   - 连接失败时内部会产生 `error` 字段，但返回体未包含  
-   **建议**：返回 `{"status":"Error","message":"...","pcan_info":{}}` 便于前端提示。
+1. **进详情用 `zhujiid` / URL `hid`**，不要解析 hostname。  
+2. **模式回读用 `isAutoMode` / `is_auto_mode`**，不要用已删除的 `outputs_lock`。  
+3. **历史以后端为准**；前端只 `get_history`，避免整表 `save_history_file` 截断。  
+4. **晚连 PCAN**：MCU 故障 `0x10` 多为边沿上报，晚连可能看不到已存在故障，需板子复位或 MCU 增加同步。  
+5. 控制面板只使用 **`send_host_control`**；旧 `control_dc` / 8 路 IO 面板已从代码中删除。
 
 ---
 
-## 附录 B：前端建议的接口封装（可选）
-
-建议前端统一封装一层：
+## 附录 B：前端封装示例
 
 ```js
 const api = window.pywebview.api;
@@ -423,22 +264,19 @@ const api = window.pywebview.api;
 export async function Api_SearchPcan() {
   return await api.search_serial_ports();
 }
-
 export async function Api_Connect() {
   return await api.connect_serial_port();
 }
-
 export async function Api_GetAllHosts() {
   return await api.get_all_hosts();
 }
-
 export async function Api_GetHostData(id) {
   return await api.get_host_data(id);
 }
-
-export async function Api_Control(hostid, sw, status) {
-  return await api.control_dc(hostid, sw, status);
+export async function Api_HostControl(hostid, command, param1 = 0, param2 = 0) {
+  return await api.send_host_control(hostid, command, param1, param2);
+}
+export async function Api_GetHistory(hostid, limit = 200) {
+  return await api.get_history(hostid, limit);
 }
 ```
-
-这样页面逻辑更清晰，也方便以后替换为 HTTP/WebSocket。

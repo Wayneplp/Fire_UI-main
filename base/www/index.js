@@ -49,9 +49,10 @@ function bootApp() {
 				// 6. 报警信息列表
 				const currentHostFaults = Vue.ref([]);
 				
-				// 7. 主板警报输出
-				const dcControlStatus = Vue.ref(Array(8).fill(false));
-				const isAutoMode = Vue.ref(true);  // 初始化为false或根据需要的默认值	
+				// 7. 主板警报输出（当前控制面板走 send_host_control，不再使用旧 8 路 IO 面板）
+				const isAutoMode = Vue.ref(true);  // 首包 0x01 到达前默认；以回读为准
+				// 本地刚切换后的短暂窗口内，不让轮询用旧 Data[7] 盖掉显示
+				let modeHoldUntilMs = 0;
 
 				// 8. 自动时，主板当前IO输出状态
 				const outputsStatus = Vue.ref(null);
@@ -60,13 +61,8 @@ function bootApp() {
 				const inputsStatus = Vue.ref(null);				
 				// ========================================================================
 				
-				const historyCache = Vue.ref({}); // { [hid]: list }
-
 				// ========================================================================
 				// 临时变量
-				// 新增输出状态锁数组
-				const outputslockStatus = Vue.ref(null);
-				
 				// 故障数据（结构体）
 				const faults = Vue.ref({});	
 				
@@ -132,6 +128,11 @@ function bootApp() {
 					if (problem.viewed) {
 						return 'grey';
 					}
+
+					if (problem.is_offline || problem.status === '离线'
+						|| (problem.problem && String(problem.problem).indexOf('主板离线') >= 0)) {
+						return 'orange';
+					}
 					
 					// 未查看的问题，根据问题类型显示颜色，不考虑主机是否在线
 					if (problem.alertLevel >= 3) {
@@ -170,6 +171,10 @@ function bootApp() {
 
 						// 默认选中这个设备（用设备名做 value）
 						selectedPort.value = info.Device_name;
+
+						if (info.warning) {
+							ElMessage.warning(info.warning);
+						}
 
 					} catch (error) {
 						console.error(error);
@@ -222,9 +227,8 @@ function bootApp() {
 					selectedPort.value = '';
 					isConnected.value = false;
 
-					// 3) 清空主页数据（index.html 的表）
-					hostStatus.value = [];
-					hostProblems.value = [];
+					// 3) 主页列表：不清空曾接入主机（后端会标离线后仍返回）
+					// hostStatus / hostProblems 由断开后 get_all_hosts 刷新
 
 					// 4) 清空详情页数据（detail.html 的表/状态）
 					selectedHostInfo.value = null;
@@ -235,8 +239,6 @@ function bootApp() {
 					if (typeof currentHostHistory !== 'undefined') currentHostHistory.value = [];
 
 					outputsStatus.value = null;
-					outputslockStatus.value = null;
-					dcControlStatus.value = Array(8).fill(false);
 					inputsStatus.value = null;
 					isAutoMode.value = true;
 
@@ -258,8 +260,13 @@ function bootApp() {
 					try {
 						const result = await api.disconnect_serial_port();
 						if (result.status === 'Disconnected') {
-							// 1) 全部 UI 清空
+							// 1) 清详情/连接态，但主机列表保留（拉一次离线态）
 							resetUiState();
+							try {
+								await get_all_hosts();
+							} catch (e) {
+								console.error("断开后刷新主机列表失败:", e);
+							}
 							// 2) 回到连接页
 							currentPage.value = 'serial';
 							ElementPlus.ElMessage.success("CAN已断开");
@@ -286,37 +293,6 @@ function bootApp() {
 
 				searchSerialPorts();
 				// ========================================================================
-
-// 修改处理控制按钮点击的函数
-				const handleDCControl = async (number) => {
-						if (!selectedHost.value) {
-							ElMessage.warning("请先选择主机");
-							return;
-						}
-						// 如果是第9个按钮，切换自动/手动模式
-						if (number == 9) {
-							const newStatus = !isAutoMode.value;
-							const result = await api.control_dc(selectedHost.value, number, newStatus);
-							if (result.status === 'success') {
-								isAutoMode.value = newStatus;
-							} else {
-								ElMessage.error(result.message || "模式切换失败");
-							}
-						} else {
-							// 1-8号按钮的处理逻辑
-							const buttonIndex = number - 1;
-							const newStatus = !dcControlStatus.value[buttonIndex];
-							const result = await api.control_dc(selectedHost.value, number, newStatus);
-							if (result.status !== 'success') {
-								ElMessage.error(result.message || "控制失败");
-								return;
-							}
-							dcControlStatus.value[buttonIndex] = newStatus;
-							if (outputsStatus.value) {
-								outputsStatus.value[buttonIndex] = newStatus;
-							}
-						}
-				};
 
 				const getFireStatusText = (index) => {
 					const status = fireExtinguisherStatus.value[index];
@@ -351,19 +327,10 @@ function bootApp() {
 					const command = isAutoMode.value ? 'manual' : 'auto';
 					const result = await sendHostControl(command);
 					if (result.status === 'success') {
-						isAutoMode.value = !isAutoMode.value;
-                    
-						// 立刻刷新右侧历史（不等下一秒轮询）
-						const hid = selectedHost.value;
-						try {
-							const fresh = await api.get_history(hid, 50);
-							const localList = historyCache.value[hid] || [];
-							const merged = Merge_History(localList, fresh, 200);
-							historyCache.value[hid] = merged;
-							currentHostHistory.value = Normalize_History_ForUi(merged);
-						} catch (e) {
-							console.warn("刷新历史失败:", e);
-						}
+						isAutoMode.value = (command === 'auto');
+						// 等下一两帧 0x01 跟上前，避免轮询把模式打回旧值
+						modeHoldUntilMs = Date.now() + 2000;
+						await Refresh_HostHistory(selectedHost.value);
 					}
 				};
 
@@ -372,175 +339,75 @@ function bootApp() {
 					const result = await sendHostControl(command, index, 0);
 					if (result.status === 'success') {
 						fireExtinguisherStatus.value[index] = turnOn;
-						const hid = selectedHost.value;
-						try {
-							const fresh = await api.get_history(hid, 50);
-							const localList = historyCache.value[hid] || [];
-							const merged = Merge_History(localList, fresh, 200);
-							historyCache.value[hid] = merged;
-							currentHostHistory.value = Normalize_History_ForUi(merged);
-						} catch (e) {
-							console.warn("刷新历史失败:", e);
-						}
+						await Refresh_HostHistory(selectedHost.value);
 					}
 				};
 
 				const resetHost = async () => {
 					await sendHostControl('reset');
 				};
-				// 取模拟数据部分，前端调试用
+				// 取数据中转（get_all_hosts 经 xhr.whole 赋值，避免偶发直接赋值丢失）
 				// ========================================================================
-				xhr = Vue.ref({});	
-				
-				/*
-				// 这个是一起读的，更换成下面分开的
-				const get_all_data = async () => {
-					xhr = await api.get_all_hosts();
-					console.log(xhr)
-					
+				xhr = Vue.ref({});
 
- 					hostStatus.value = xhr.whole.hostStatus;
-					hostProblems.value = xhr.whole.hostProblems;
-					
-					selectedHostInfo.value = xhr.host.selectedHostInfo;
-					detectors.value = xhr.host.detectors;
-					subboards.value = xhr.host.subboards;
-					currentHostFaults.value = xhr.host.currentHostFaults;
-					outputsStatus.value = xhr.host.outputsStatus;
-					outputslockStatus.value = xhr.host.outputslockStatus;
-					dcControlStatus.value = xhr.host.dcControlStatus;
-					inputsStatus.value = xhr.host.inputsStatus; 
-				};
-				
-				get_all_data();
-				//*/
-				
-				///*
 				const get_all_hosts = async () => {
-					aaa = await api.get_all_hosts();
-					
-					// $$$$$ swgao 此处不知为何，不能直接使用函数返回，需要aaa中转
-					xhr.whole = aaa;//await api.get_all_hosts();//aaa;
-					//console.log(555,xhr.whole);
-					
-					hostStatus.value = xhr.whole.hostStatus;
-					hostProblems.value = xhr.whole.hostProblems;
-										
+					const data = await api.get_all_hosts();
+					const statusList = (data && Array.isArray(data.hostStatus)) ? data.hostStatus : [];
+					const problemList = (data && Array.isArray(data.hostProblems)) ? data.hostProblems : [];
+					xhr.whole = data || {};
+					hostStatus.value = statusList.slice();
+					hostProblems.value = problemList.map((p) => Object.assign({}, p));
 				};
-				// 统一把历史记录变成 UI 需要的字段
+				// 历史只读展示：后端内存为准，UI 最多显示最近 N 条；不回写 save_history_file
+				const HISTORY_UI_LIMIT = 200;
+
 				const Normalize_History_ForUi = (list) => {
-				return (list || []).map(r => ({
-					...r,
-					typeText: HistoryTypeText(r),  // 你已有
-					timeText: r.time ? new Date(r.time * 1000).toLocaleString() : ""
-				}));
+					return (list || []).map(r => ({
+						...r,
+						typeText: HistoryTypeText(r),
+						timeText: r.time ? new Date(r.time * 1000).toLocaleString() : ""
+					}));
 				};
 
-				// 合并去重（按字段拼 key，你可以按实际字段调整）
-				const Merge_History = (oldList, newList, maxKeep = 100) => {
-				const keyOf = (r) => [
-					r?.time ?? "",
-					r?.type ?? "",
-					r?.code ?? "",
-					r?.addr ?? "",
-					r?.message ?? ""
-				].join("|");
-
-				const map = new Map();
-				(oldList || []).forEach(r => map.set(keyOf(r), r));
-				(newList || []).forEach(r => map.set(keyOf(r), r)); // 新覆盖旧
-
-				const merged = Array.from(map.values()).sort((a, b) => (b.time || 0) - (a.time || 0));
-				return merged.slice(0, maxKeep);
-				};
-
-				const Load_LocalHistory = async (hid, limit = 200) => {
-				try {
-					if (!api.load_history_file) return [];
-					const local = await api.load_history_file(hid, limit);
-					return Array.isArray(local) ? local : [];
-				} catch (e) {
-					console.warn("Load_LocalHistory failed:", e);
-					return [];
-				}
-				};
-
-				const Save_LocalHistory = async (hid, list) => {
-				try {
-					if (!api.save_history_file) return;
-					await api.save_history_file(hid, list);
-				} catch (e) {
-					console.warn("Save_LocalHistory failed:", e);
-				}
-				};
-
-				// ===== 历史记录文件保存节流 =====
-				let lastHistorySaveMs = 0;
-				const Can_SaveHistory_Now = () => {
-				const now = Date.now();
-				if (now - lastHistorySaveMs < 5000) return false; // 5 秒一次
-				lastHistorySaveMs = now;
-				return true;
+				const Refresh_HostHistory = async (hid, limit = HISTORY_UI_LIMIT) => {
+					if (hid == null || hid === '') return;
+					try {
+						if (!api.get_history) {
+							currentHostHistory.value = [];
+							return;
+						}
+						const list = await api.get_history(hid, limit);
+						const arr = Array.isArray(list) ? list.slice() : [];
+						// 后端返回时间升序尾部切片；表格按新→旧显示
+						arr.sort((a, b) => (b.time || 0) - (a.time || 0));
+						currentHostHistory.value = Normalize_History_ForUi(arr);
+					} catch (e) {
+						console.warn("Refresh_HostHistory failed:", e);
+					}
 				};
 
 				const get_host_data = async (hid) => {
-					xhr.host = await api.get_host_data(hid);
-					
-					selectedHostInfo.value = xhr.host.selectedHostInfo;
-					detectors.value = xhr.host.detectors;
-					subboards.value = xhr.host.subboards;
-					currentHostFaults.value = xhr.host.currentHostFaults;
-					outputsStatus.value = xhr.host.outputsStatus;
-					outputslockStatus.value = xhr.host.outputslockStatus;
-					// 根据 outputslockStatus 的第一个值设置 isAutoMode
-					isAutoMode.value = outputslockStatus.value[0];
-					dcControlStatus.value = xhr.host.dcControlStatus;
-					inputsStatus.value = xhr.host.inputsStatus;                    
-					
-					
-					// ===== 新增：拉取 0x10 历史记录 =====
-					// ===== 历史记录：本地缓存优先，在线更新，节流落盘 =====
-					let localList = historyCache.value[hid] || [];
-
-					// 1) 第一次进入该 hid：从本地文件读一次 + 立刻刷新 UI
-					if (!historyCache.value[hid]) {
-					try {
-						if (api.load_history_file) {
-						localList = await api.load_history_file(hid, 200);
-						if (!Array.isArray(localList)) localList = [];
-						} else {
-						localList = [];
-						}
-					} catch (e) {
-						console.warn("load_history_file failed:", e);
-						localList = [];
+					const host = await api.get_host_data(hid);
+					// 主机不存在/暂无数据时后端返回 {}，不能当完整结构解包
+					if (!host || !host.selectedHostInfo) {
+						return;
 					}
+					xhr.host = host;
 
-					historyCache.value[hid] = localList;
-					currentHostHistory.value = Normalize_History_ForUi(localList);
+					selectedHostInfo.value = host.selectedHostInfo;
+					detectors.value = host.detectors || [];
+					subboards.value = host.subboards || [];
+					currentHostFaults.value = host.currentHostFaults || [];
+					outputsStatus.value = host.outputsStatus;
+					// 0x01 Data[7]：MCU 自动/手动回读（本地刚切换的 hold 窗口内不覆盖）
+					if (typeof host.isAutoMode === 'boolean' && Date.now() >= modeHoldUntilMs) {
+						isAutoMode.value = host.isAutoMode;
 					}
+					inputsStatus.value = host.inputsStatus;
 
-					// 2) 在线拉最新并合并（在线失败也没关系）
-					try {
-					const fresh = await api.get_history(hid, 50);
-
-					const merged = Merge_History(localList, fresh, 200);
-					historyCache.value[hid] = merged;
-
-					// 用合并后的结果刷新 UI
-					currentHostHistory.value = Normalize_History_ForUi(merged);
-
-					// 3) 节流落盘（只保存一次）
-					if (api.save_history_file && Can_SaveHistory_Now()) {
-						await api.save_history_file(hid, merged);
-					}
-					} catch (e) {
-					console.warn("get_history failed:", e);
-					// 保持显示本地缓存即可
-					}
-
+					await Refresh_HostHistory(hid);
 				};
-				get_all_hosts();
+				// 未连接时不要拉主机表（history.json 恢复的幽灵主机）
 				// get_host_data(1);
 
 				// 添加定时刷新函数（打包 exe 长期运行：降低轮询频率，减轻 CPU/接口压力）
@@ -549,6 +416,7 @@ function bootApp() {
 					if (updateTimer.value) {
 						clearInterval(updateTimer.value);
 					}
+					get_all_hosts();
 					updateTimer.value = setInterval(() => {
 						get_all_hosts();
 					}, UI_REFRESH_MS);
@@ -569,30 +437,36 @@ function bootApp() {
 				// 如果是详情页面，从URL获取主机ID并初始化数据
 				if (isDetailPage) {
 					const params = new URLSearchParams(window.location.search);
-					const hostname = params.get('hostname');
-					if (!hostname) {
-						console.error("detail.html 缺少 hostname 参数");
+					const hostId = parseInt(params.get('hid'), 10);
+					if (!Number.isFinite(hostId)) {
+						console.error("detail.html 缺少有效 hid 参数");
 						ElementPlus.ElMessage.error("缺少主机参数，请从主页进入");
 					} else {
-					const hostId = parseInt(hostname.replace(/[^0-9]/g, ''));
-					
-					// 设置当前选中的主机ID
-					selectedHost.value = hostId;
-					console.log("详情页面初始化，主机ID:", hostId);
-					
-					// 初始化数据
-					get_host_data(hostId);
-					
-					// 启动定时刷新
-					Vue.onMounted(() => {
-						startAutoRefresh1(hostId);
-					});
+						selectedHost.value = hostId;
+						console.log("详情页面初始化，主机ID:", hostId);
+						Vue.onMounted(async () => {
+							await getConnectionStatus();
+							// 未连接也允许看详情（主板离线应显示在故障栏）
+							if (!isConnected.value) {
+								ElementPlus.ElMessage.warning("未连接 PCAN，主机将显示为离线");
+							}
+							await get_host_data(hostId);
+							startAutoRefresh1(hostId);
+						});
 					}
 				} else {
-					// 在主页面启动常规刷新
-					Vue.onMounted(() => {
-						getConnectionStatus();
-
+					// 主页：按连接态决定是否轮询（从详情返回时页面会重载，不能只依赖「点连接」那一次）
+					Vue.onMounted(async () => {
+						await getConnectionStatus();
+						// 曾接入主机始终展示（未连接则为离线），列表不清空
+						try {
+							await get_all_hosts();
+						} catch (e) {
+							console.error("主页加载主机列表失败:", e);
+						}
+						if (isConnected.value) {
+							startAutoRefresh();
+						}
 					});
 				}
 
@@ -660,23 +534,47 @@ function bootApp() {
 					currentPage.value = 'hostSelect';
 					window.location.href = `./index.html`;									
 				};					
-				// 进入主机
-				const enterHost = async (item) => {
-					if (!item || !item.hostname) {
-						console.error("enterHost: 缺少必要的参数");
+				// 进入主机（用后端 zhujiid，不再从 hostname 抠数字）
+				// 搜索/刷新主机列表（主机靠 CAN 上报出现，此处强制拉一次列表）
+				const searchHosts = async () => {
+					await getConnectionStatus();
+					// 详情页点「搜索主机」：回到主页看全表（主页 onMounted 会刷新）
+					if (isDetailPage) {
+						window.location.href = './index.html';
 						return;
 					}
-					
-					// 获取最新连接状态
+					try {
+						await get_all_hosts();
+						const n = (hostStatus.value || []).length;
+						if (n > 0) {
+							ElementPlus.ElMessage.success(`已刷新，当前 ${n} 台主机`);
+						} else if (!isConnected.value) {
+							ElementPlus.ElMessage.warning("未连接 PCAN，且暂无曾接入主机记录");
+						} else {
+							ElementPlus.ElMessage.info("已刷新，暂未发现主机（需板子上报 CAN 数据）");
+						}
+					} catch (e) {
+						console.error("searchHosts failed:", e);
+						ElementPlus.ElMessage.error("刷新主机列表失败");
+					}
+				};
+
+				const enterHost = async (item) => {
+					const hostId = Number(item?.zhujiid);
+					if (!Number.isFinite(hostId)) {
+						console.error("enterHost: 缺少有效 zhujiid", item);
+						ElementPlus.ElMessage.error("主机ID无效，无法进入详情");
+						return;
+					}
+
 					await getConnectionStatus();
-					
-					// 从主机名中提取ID
-					const hostId = parseInt(item.hostname.replace(/[^0-9]/g, ''));
+					if (!isConnected.value) {
+						ElementPlus.ElMessage.warning("未连接 PCAN，将以离线状态查看主机");
+					}
+
 					selectedHost.value = hostId;
 					console.log("开始启动主机数据定时器, 主机ID:", hostId);
-					
-					// 跳转到详情页面
-					window.location.href = `./detail.html?hostname=${item.hostname}`;
+					window.location.href = `./detail.html?hid=${hostId}`;
 				};		
 				//*/
 					
@@ -730,9 +628,7 @@ function bootApp() {
 					detectors,				//探测器结构体->getDetectorData
 					subboards,				//分区探测子控制器结构体->get_subboard_status
 					currentHostFaults,		//主机当前的故障结构体->faults->get_detector_status
-					outputsStatus,			//自动模式时，主机当前警报输出状态
-					//outputslockStatus,	//			
-					dcControlStatus,		//手动模式时，主机要进行开关控制
+					outputsStatus,			//主板 outputs 回读（0x01 Data[5]）
 					inputsStatus,			//主机报警输入结构体
 
 
@@ -752,6 +648,7 @@ function bootApp() {
 					//页面切换函数
 					enterHost,
 					backToHostSelect,
+					searchHosts,
 
 					dialogVisible,
 					handOpen,
@@ -762,14 +659,12 @@ function bootApp() {
 					resetHost,
 
 					isAutoMode,				//手动、自动变量
-					handleDCControl,		//主机输出控制函数
 					currentHostHistory,	 		// 主机历史记录
 					/*					
 					hostAutoModeMap,		//主机8个警报输出状态记录
 					isAutoMode,				//手动、自动变量
 					
 					//以下是函数
-					handleDCControl,		//主机输出控制函数
 					updateHostData,			//刷新主机数据函数
 										
 					updateTimer,			//页面刷新函数

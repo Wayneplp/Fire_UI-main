@@ -1,0 +1,42 @@
+# Fire_UI 问题清单（按现状维护，勿当历史考古）
+
+## 已修复（不必再跟）
+
+- 历史解码 `return("Null")` 崩接收线程
+- 前端周期性 `save_history_file` 截断历史
+- 回主页后列表不自动刷新
+- `get_host_data` 空对象导致前端 TypeError
+- 自动/手动误用 `outputs_lock`；已改为 `isAutoMode` / `is_auto_mode`
+- 进主机用 hostname 抠数字；已改为 `zhujiid`
+- 在线心跳只刷 0x01；任意业务帧都会刷新
+- 历史无锁 / 非原子写；已 RLock + 原子落盘
+- 未连 PCAN 仍显示/可进幽灵主机
+- `searchHosts` 未 export / 主页无事件
+- 故障列表探测器 + active_faults 双重统计
+- 旧 `control_dc` / 8 路 IO 死代码已删
+- `API.md` / `requirements.txt`(python-can) 已对齐
+- `browser-api.js` mock 形状已对齐 Can_Api
+- 多 PCAN 搜索阶段 `raise` 崩进程 → 改用第一台并返回 `warning`
+- 页面标题 Document → 产品名
+- 空壳 `base/www/pages/*.html` 已删除
+- 前端 `outputslockStatus` / 旧 `get_all_data` 死代码已清
+
+## 未修（不改 MCU 则无法完整解决）
+
+- 板子先上电、后连 PCAN：MCU 不推全量，UI 只能靠后续帧慢慢补
+
+## 未修（PC 侧可做，暂未做）
+
+- 灭火器 1/2 UI：实际同一总开关；状态仅前端内存，刷新后「未知」（真机回读需 MCU）
+- `notes.js` 未接入页面（后端 `get_notes`/`save_notes` 已有）
+- `viewProblemDetails` 半成品（按钮注释、未用 `zhujiid` 进详情）
+
+## 已补充（相对上一版）
+
+- 主板离线写入故障栏（主页 hostProblems + 详情 currentHostFaults）
+- 曾接入主板（`ever_seen` / history 恢复）保留在控制系统列表，断开不清空
+
+## 其它
+
+- `reademe.md` 几乎为空（文档完善另说）
+- 本文件随代码更新；与 `TODO.md` 产品待办分开看
