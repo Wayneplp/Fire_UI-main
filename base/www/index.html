@@ -1,0 +1,734 @@
+<!DOCTYPE html>
+<html lang="zh">
+
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>百安消防主站控制系统</title>
+    
+    <!-- 使用本地文件 -->
+    <script src="lib/vue.js"></script>
+    <link rel="stylesheet" href="lib/element-plus.css">
+    <script src="lib/element-plus.js"></script>
+    <script src="lib/element-plus-locale-zh-cn.js"></script>
+    <script>
+        // 检测是否在浏览器中运行
+        if (typeof pywebview === 'undefined') {
+            // 如果是浏览器环境，加载模拟 API
+            document.write('<script src="browser-api.js"><\/script>');
+        }
+    </script>
+    <script src="index.js"></script>
+</head>
+<body>
+    <div id="app">
+        <el-container class="layout-container">
+            <el-aside width="200px" class="aside">
+                <el-scrollbar>
+                    <el-menu
+                        :default-active="currentMenu"
+                        class="menu"
+                        @select="handleSelect"
+                        style="margin-top: 10px;"
+                    >
+                        <el-menu-item 
+                            v-for="(name, key) in menuItems" 
+                            :key="key"
+                            :index="key"
+                        >
+                            <span>{{ menuItems[key] }}</span>
+                        </el-menu-item>
+                    </el-menu>
+                </el-scrollbar>
+            </el-aside>
+
+            <el-main class="main">
+                <div class="title-container">
+                    <h1 style="margin: 20px 0;">百安消防主站控制系统</h1>
+                </div>
+
+                <div class="control-container">
+                    <el-row :gutter="20">
+                        <!-- 左半边：串口选择 -->
+                        <el-col :span="12">
+                            <el-row :gutter="10">
+                                <el-col :span="8">
+                                    <el-select v-model="selectedPort" placeholder="选择串口" style="width: 100%">
+                                        <el-option
+                                            v-for="(desc, port) in serialPorts"
+                                            :key="port"
+                                            :label="`${port} - ${desc}`"
+                                            :value="port"
+                                        />
+                                    </el-select>
+                                </el-col>
+                                <el-col :span="8">
+                                    <el-button type="primary" @click="searchSerialPorts">搜索串口</el-button>
+                                </el-col>
+                                <el-col :span="4">
+                                    <el-button 
+                                        :type="isConnected ? 'danger' : 'success'"
+                                        @click="isConnected ? disconnectSerialPort() : connectMainboard()"
+                                    >
+                                        {{isConnected ? '断开连接' : '连接'}}
+                                    </el-button>
+                                </el-col>
+                            </el-row>
+                        </el-col>
+
+                        <!-- 右半边：主板ID控制 -->
+                        <el-col :span="12">
+                            <el-row :gutter="10">
+                                <el-col :span="4">
+                                    <el-button type="info" @click="queryMainboardId">查询ID</el-button>
+                                </el-col>
+                                <el-col :span="6">
+                                    <el-input-number 
+                                        v-model="tempMainboardId"
+                                        :min="minMainboardId"
+                                        :max="20"
+                                        :controls="false"
+                                        placeholder="仓内主机ID"
+                                        size="default"
+                                        style="width: 100%"
+                                    />
+                                </el-col>
+                                <el-col :span="4">
+                                    <el-button 
+                                        type="primary" 
+                                        @click="updateMainboardId"
+                                        :disabled="!isConnected"
+                                    >设置ID</el-button>
+                                </el-col>
+                                <el-col :span="4">
+                                    <el-button 
+                                        type="warning"
+                                        @click="showSubboardDialog"
+                                        :disabled="!isConnected"
+                                    >配置分区控制器</el-button>
+                                </el-col>
+                            </el-row>
+                        </el-col>
+                    </el-row>
+                </div>
+
+                    <!-- 第二行：配置控制 -->
+                    <el-row :gutter="20" style="margin-top: 15px;">
+                        <el-col :span="12">
+                            <el-row :gutter="10">
+                                <el-col :span="8">
+                                    <el-button 
+                                        type="warning" 
+                                        @click="sendTriggerConfig"
+                                        :disabled="!isConnected || buttonCooldown > 0"
+                                    >
+                                        {{ buttonCooldown > 0 ? `更新触发映射 (${buttonCooldown}s)` : '更新触发映射' }}
+                                    </el-button>
+                                </el-col>
+                                <el-col :span="8">
+                                    <el-button 
+                                        type="danger" 
+                                        @click="clearAllConfig"
+                                        :disabled="!isConnected || buttonCooldown > 0"
+                                    >
+                                        {{ buttonCooldown > 0 ? `清空配置 (${buttonCooldown}s)` : '清空配置' }}
+                                    </el-button>
+                                </el-col>
+                                <el-col :span="8">
+                                    <el-button 
+                                        type="success" 
+                                        @click="writeToFlash"
+                                        :disabled="!isConnected || buttonCooldown > 0"
+                                    >
+                                        {{ buttonCooldown > 0 ? `写入Flash (${buttonCooldown}s)` : '写入Flash' }}
+                                    </el-button>
+                                </el-col>
+                            </el-row>
+                        </el-col>
+                        <el-col :span="12">
+                            <el-row :gutter="10">
+                                <el-col :span="18">
+                                    <el-input 
+                                        v-model="sendText" 
+                                        placeholder="请输入16进制数据，如：AA 01 02 F5 03 08 00 00 00 00 00 00 00 00"
+                                        clearable
+                                        style="width: 100%"
+                                    ></el-input>
+                                </el-col>
+                                <el-col :span="6">
+                                    <el-button 
+                                        type="primary" 
+                                        @click="sendText && sendTextData()"
+                                    >发送</el-button>
+                                </el-col>
+                            </el-row>
+
+                            <!-- IP配置模块 - 放置在16进制输入框下方 -->
+                            <!-- <el-row :gutter="10" style="margin-top: 15px;">
+                                <el-col :span="18">
+                                    <el-input 
+                                        v-model="ipConfigText" 
+                                        placeholder="请输入IP配置，如：SetIp:2346,cn.bazhxf.com"
+                                        clearable
+                                        style="width: 100%"
+                                    ></el-input>
+                                </el-col>
+                                <el-col :span="6">
+                                    <el-button 
+                                        type="primary" 
+                                        @click="handleSetIp"
+                                        :disabled="!isConnected || ipConfigText.trim() === ''"
+                                    >设置IP</el-button>
+                                </el-col>
+                            </el-row> -->
+                            
+                        </el-col>
+                        <!-- 将IP配置区域放在这里，在16进制输入框的下方 -->
+                        <!-- <el-col :span="12">
+                            <el-row :gutter="10">
+                                <el-col :span="18">
+                                    <el-input 
+                                        v-model="ipConfigText" 
+                                        placeholder="请输入IP配置，如：SetIp:2346,cn.bazhxf.com"
+                                        clearable
+                                        style="width: 100%"
+                                    ></el-input>
+                                </el-col>
+                                <el-col :span="6">
+                                    <el-button 
+                                        type="primary" 
+                                        @click="handleSetIp"
+                                        :disabled="!isConnected || ipConfigText.trim() === ''"
+                                    >设置IP</el-button>
+                                </el-col>
+                            </el-row>
+                        </el-col> -->
+
+                    </el-row>
+                    <!-- 在第二行配置控制后添加新的一行 -->
+                    <el-row :gutter="20" style="margin-top: 15px;">
+                        <el-col :span="12">
+                            <el-row :gutter="10">
+                                <el-col :span="8">
+                                    <el-button 
+                                        type="danger" 
+                                        @click="restartSystem"
+                                        :disabled="!isConnected || buttonCooldown > 0"
+                                    >
+                                        {{ buttonCooldown > 0 ? `重启系统 (${buttonCooldown}s)` : '重启系统' }}
+                                    </el-button>
+                                </el-col>
+                                <el-col :span="8">
+                                    <el-button 
+                                        type="warning" 
+                                        @click="openErrorLog"
+                                        :disabled="!isConnected || buttonCooldown > 0"
+                                    >
+                                        {{ buttonCooldown > 0 ? `错误记录 (${buttonCooldown}s)` : '错误记录' }}
+                                    </el-button>
+                                </el-col>
+                                <el-col :span="8">
+                                    <el-button 
+                                        type="info" 
+                                        @click="openSystemLog"
+                                        :disabled="!isConnected || buttonCooldown > 0"
+                                    >
+                                        {{ buttonCooldown > 0 ? `系统日志 (${buttonCooldown}s)` : '系统日志' }}
+                                    </el-button>
+                                </el-col>
+                            </el-row>
+                        </el-col>
+                        <el-col :span="12">
+                            <el-row :gutter="10">
+                                <!-- IP配置模块 - 放置在16进制输入框下方 -->
+                                <el-col :span="18">
+                                    <el-input 
+                                        v-model="ipConfigText" 
+                                        placeholder="请输入云平台地址，如：2346,cn.bazhxf.com"
+                                        clearable
+                                        style="width: 100%"
+                                    ></el-input>
+                                </el-col>
+                                <el-col :span="6">
+                                    <el-button 
+                                        type="primary" 
+                                        @click="handleSetIp"
+                                        :disabled="!isConnected || ipConfigText.trim() === ''"
+                                    >设置IP</el-button>
+                                </el-col>
+                                <!-- <el-col :span="8">
+                                    <el-button 
+                                        type="success" 
+                                        @click="generateFirmware"
+                                        :disabled="!isConnected || buttonCooldown > 0"
+                                    >
+                                        生成固件
+                                    </el-button>
+                                </el-col>
+                                <el-col :span="8">
+                                    <el-button 
+                                        type="info" 
+                                        @click="sendConfig"
+                                        :disabled="!isConnected || buttonCooldown > 0"
+                                    >
+                                        一键配置
+                                    </el-button>
+                                </el-col> -->
+                            </el-row>
+                        </el-col>
+                    </el-row>
+
+
+
+                <!-- 修改数据显示区域 -->
+                <el-card class="data-container" v-if="isConnected">
+                    <template #header>
+                        <div class="card-header">
+                            <span>仓内主机{{ tempMainboardId }}</span>
+                        </div>
+                    </template>
+                    
+                    <!-- 主板控制板 -->
+                    <div v-if="currentMenu.startsWith('Board_') && !currentMenu.includes('_', 6)">
+                        <h3>仓内主机继电器输出</h3>
+                        <div class="table-container">
+                            <el-table :data="mainboardRows" row-key="outputNo" border style="width: 100%">
+                                <el-table-column label="输出" width="80">
+                                    <template #default="scope">
+                                        {{ `${scope.row.outputNo}号输出` }}
+                                    </template>
+                                </el-table-column>
+                                
+                                <el-table-column label="报警来源" width="520">
+                                    <template #default="scope">
+                                        <div class="trigger-cell">
+                                            <span>{{ scope.row.level2TriggerDescription }}</span>
+                                            <el-button size="small" type="primary" @click="handleAddTrigger(scope.row, 'level2')">添加</el-button>
+                                        </div>
+                                    </template>
+                                </el-table-column>
+                                
+                                <el-table-column label="操作" width="100">
+                                    <template #default="scope">
+                                        <el-button size="small" type="warning" @click="handleReset(scope.row)">重置</el-button>
+                                    </template>
+                                </el-table-column>
+                            </el-table>
+                        </div>
+                    </div>
+
+                    <!-- 子板控制面板 -->
+                    <div v-if="currentMenu.includes('_', 6)">
+                        <h2 v-if="selectedSubboardId">分区控制器{{ selectedSubboardId }}号</h2>
+                        <div class="table-container">
+                            <el-table :data="subboardRows" border style="width: 100%">
+                                <el-table-column label="输出" width="80">
+                                    <template #default="scope">
+                                        {{ `${(scope.row.outputNo+1)%2+1}号输出` }}
+                                    </template>
+                                </el-table-column>
+                                
+                                <!-- 二级触发列 -->
+                                <el-table-column label="报警来源" width="520">
+                                    <template #default="scope">
+                                        <div class="trigger-cell">
+                                            <span>{{ scope.row.level2TriggerDescription }}</span>
+                                            <el-button size="small" type="primary" @click="handleAddTrigger(scope.row, 'level2')">添加</el-button>
+                                        </div>
+                                    </template>
+                                </el-table-column>
+                                
+                                <!-- 重置列 -->
+                                <el-table-column label="操作" width="100">
+                                    <template #default="scope">
+                                        <el-button size="small" type="warning" @click="handleReset(scope.row)">重置</el-button>
+                                    </template>
+                                </el-table-column>
+                            </el-table>
+                        </div>
+                    </div>
+                </el-card>
+
+                <!-- 修改触发条件选择对话框 -->
+                <el-dialog
+                    v-model="triggerDialogVisible"
+                    title="选择触发条件"
+                    class="trigger-dialog"
+                    :close-on-click-modal="false"
+                    :show-close="true"
+                    @close="triggerDialogVisible = false"
+                >
+                    <div class="trigger-selector">
+                        <el-row :gutter="20" justify="center">
+                            <!-- 页触发信号 (0-31) -->
+                            <el-col :span="6" v-if="showTriggerLists.webTrigger">
+                                <el-card>
+                                    <template #header>
+                                        <div class="card-header">网页触发信号 (ID: 0-31)</div>
+                                    </template>
+                                    <el-checkbox-group v-model="selectedWebTriggers">
+                                        <el-checkbox 
+                                            v-for="i in 32" 
+                                            :key="i-1"
+                                            :label="i-1"
+                                        >
+                                            [{{ i-1 }}] 网页触发{{ i-1 }}号
+                                        </el-checkbox>
+                                    </el-checkbox-group>
+                                </el-card>
+                            </el-col>
+                            
+                            <!-- 显示多个列表时，整布局 -->
+                            <template v-if="!showTriggerLists.webTrigger">
+                                <!-- 主板输入触发信号 (32-39) -->
+                                <!-- <el-col :span="8" v-if="showTriggerLists.mainboardTrigger">
+                                    <el-card>
+                                        <template #header>
+                                            <div class="card-header">仓内主机输入触发信号 (ID: 32-39)</div>
+                                        </template>
+                                        <el-checkbox-group v-model="selectedMainboardTriggers">
+                                            <el-checkbox 
+                                                v-for="i in 8" 
+                                                :key="i+31"
+                                                :label="i+31"
+                                            >
+                                                [{{ i+31 }}] 输入{{ i }}号
+                                            </el-checkbox>
+                                        </el-checkbox-group>
+                                    </el-card>
+                                </el-col> -->
+                                
+                                <!-- 探测器触发信号 (100-299) -->
+                                <el-col :span="8" v-if="showTriggerLists.detectorTrigger">
+                                    <el-card>
+                                        <template #header>
+                                            <div class="card-header">探测器触发信号 (ID: 100-299)</div>
+                                        </template>
+                                        <el-checkbox-group v-model="selectedDetectorTriggers">
+                                            <el-checkbox 
+                                                v-for="i in 200" 
+                                                :key="i+99"
+                                                :label="i+99"
+                                            >
+                                                [{{ i+99 }}] 探测器{{ i }}号
+                                            </el-checkbox>
+                                        </el-checkbox-group>
+                                    </el-card>
+                                </el-col>
+                                
+                                <!-- 子板触发信号 (303-419) -->
+                                <el-col :span="8" v-if="showTriggerLists.subboardTrigger">
+                                    <el-card>
+                                        <template #header>
+                                            <div class="card-header">分区控制器触发信号 (ID: 303-419)</div>
+                                        </template>
+                                        <el-checkbox-group v-model="selectedSubboardTriggers">
+                                            <template v-for="id in 39" :key="id">
+                                                <el-checkbox 
+                                                    v-if="id > 0"
+                                                    v-for="offset in 3" 
+                                                    :key="`${id}-${offset}`"
+                                                    :label="303+(id-1)*3+offset-1"
+                                                >
+                                                    [{{ 303+(id-1)*3+offset-1 }}] {{ id }}号分区控制器输入{{ offset }}
+                                                </el-checkbox>
+                                            </template>
+                                        </el-checkbox-group>
+                                    </el-card>
+                                </el-col>
+                            </template>
+                        </el-row>
+                    </div>
+                    <template #footer>
+                        <div class="dialog-footer">
+                            <el-button @click="triggerDialogVisible = false">取消</el-button>
+                            <el-button type="primary" @click="confirmTriggerSelection">确定</el-button>
+                        </div>
+                    </template>
+                </el-dialog>
+
+                <!-- 添加删除触发条件的弹窗 -->
+                <el-dialog
+                    v-model="deleteDialogVisible"
+                    title="删除触发条件"
+                    width="50%"
+                >
+                    <div class="trigger-list">
+                        <template v-if="currentDeletingRow && currentDeletingRow.triggers.length">
+                            <el-card v-for="triggerId in currentDeletingRow.triggers" :key="triggerId" class="trigger-item">
+                                <div class="trigger-content">
+                                    <span>
+                                        {{ 
+                                            triggerId >= 32 && triggerId <= 39 ? 
+                                                `板入${triggerId-31}号` :
+                                            triggerId >= 100 && triggerId <= 299 ?
+                                                `探测器${triggerId-100}号` :
+                                            triggerId >= 303 ?
+                                                `子板${Math.floor((triggerId-303)/3)}输入${(triggerId-300)%3+1}` :
+                                                `触发条件${triggerId}`
+                                        }}
+                                    </span>
+                                    <el-button 
+                                        type="danger" 
+                                        size="small"
+                                        @click="confirmDeleteTrigger(triggerId)"
+                                    >
+                                        删除
+                                    </el-button>
+                                </div>
+                            </el-card>
+                        </template>
+                        <el-empty v-else description="没有可删除的触发条件" />
+                    </div>
+                    <template #footer>
+                        <span class="dialog-footer">
+                            <el-button @click="deleteDialogVisible = false">关闭</el-button>
+                        </span>
+                    </template>
+                </el-dialog>
+
+                <!-- 阈值选择对话框 -->
+                <el-dialog
+                    v-model="thresholdDialogVisible"
+                    title="选择阈值"
+                    width="300px"
+                >
+                    <div class="threshold-selector">
+                        <el-radio-group v-model="selectedThreshold" size="large">
+                            <el-radio-button 
+                                v-for="value in [...Array(11).keys(), 99]" 
+                                :key="value" 
+                                :label="value"
+                            >
+                                {{ value }}
+                            </el-radio-button>
+                        </el-radio-group>
+                    </div>
+                    <template #footer>
+                        <span class="dialog-footer">
+                            <el-button @click="thresholdDialogVisible = false">取消</el-button>
+                            <el-button type="primary" @click="confirmThresholdChange">确定</el-button>
+                        </span>
+                    </template>
+                </el-dialog>
+
+                <!-- 添加子板连接对话框 -->
+                <el-dialog
+                    v-model="subboardDialogVisible"
+                    title="分区控制器id配置"
+                    width="30%"
+                    :close-on-click-modal="false"
+                >
+                    <div style="text-align: center;">
+                        <el-row :gutter="20" style="margin-bottom: 20px;">
+                            <el-col :span="8">
+                                <el-button type="info" @click="querySubboardId">查询ID</el-button>
+                            </el-col>
+                            <el-col :span="8">
+                                <el-input-number 
+                                    v-model="tempSubboardId"
+                                    :min="1"
+                                    :max="39"
+                                    :controls="false"
+                                    placeholder="子板ID"
+                                    style="width: 100%"
+                                />
+                            </el-col>
+                            <el-col :span="8">
+                                <el-button 
+                                    type="primary" 
+                                    @click="updateSubboardId"
+                                >设置ID</el-button>
+                            </el-col>
+                        </el-row>
+                    </div>
+                </el-dialog>
+            </el-main>
+        </el-container>
+    </div>
+
+    <style>
+        body {
+            margin: 0;
+            padding: 0;
+            background-color: #f5f7fa;
+        }
+        .layout-container {
+            height: 100vh;
+        }
+        .aside {
+            background-color: #fff;
+            border-right: 1px solid #dcdfe6;
+        }
+        .menu {
+            border-right: none;
+        }
+        .main {
+            padding: 20px;
+        }
+        .title-container {
+            text-align: center;
+            margin-bottom: 15px;
+        }
+        .title-container h1 {
+            margin: 10px 0;
+        }
+        .control-container {
+            margin-bottom: 20px;
+        }
+        .send-container {
+            margin-bottom: 20px;
+        }
+        .data-container {
+            margin-top: 20px;
+            padding: 20px;
+        }
+        .card-header {
+            display: flex;
+            justify-content: space-between;
+            align-items: center;
+        }
+        .table-container {
+            margin: 20px 0;
+            width: 100%;
+        }
+        .el-table {
+            width: 100% !important;
+            margin: 0 auto;
+        }
+        .el-table td, .el-table th {
+            padding: 12px 0;
+            text-align: center;
+        }
+        .trigger-selector .el-checkbox {
+            display: block;
+            margin-left: 0;
+            margin-bottom: 10px;
+        }
+        .card-header {
+            font-weight: bold;
+        }
+        .trigger-list {
+            max-height: 400px;
+            overflow-y: auto;
+        }
+        .trigger-item {
+            margin-bottom: 10px;
+        }
+        .trigger-content {
+            display: flex;
+            justify-content: space-between;
+            align-items: center;
+        }
+        .trigger-selector .el-card__body {
+            height: 400px;  /* 固定高度 */
+            overflow-y: auto;  /* 垂直滚动 */
+            padding: 10px;
+        }
+        
+        .trigger-selector .el-checkbox-group {
+            display: flex;
+            flex-direction: column;
+        }
+        
+        .trigger-selector .el-checkbox {
+            margin-left: 0;
+            margin-bottom: 8px;
+            white-space: nowrap;  /* 防止文字换行 */
+        }
+        
+        /* 调整对话框宽度 */
+        .trigger-dialog {
+            width: 80% !important;  /* 恢为80% */
+            max-width: 1200px;      /* 恢复原来的最大宽度 */
+        }
+        
+        /* 化滚动条 */
+        .trigger-selector .el-card__body::-webkit-scrollbar {
+            width: 6px;
+        }
+        
+        .trigger-selector .el-card__body::-webkit-scrollbar-thumb {
+            background-color: #909399;
+            border-radius: 3px;
+        }
+        
+        .trigger-selector .el-card__body::-webkit-scrollbar-track {
+            background-color: #f5f7fa;
+        }
+        
+        /* 添加新的样式 */
+        .level3-trigger {
+            display: flex;
+            align-items: center;
+            justify-content: space-between;
+            padding-right: 10px;
+        }
+        
+        .trigger-text {
+            flex: 1;
+            margin-right: 10px;
+            text-align: left;
+        }
+        
+        .threshold-input {
+            flex-shrink: 0;
+            margin-left: 8px;
+        }
+        
+        /* 添加新的样式 */
+        .trigger-cell {
+            display: flex;
+            align-items: center;
+            justify-content: space-between;
+            gap: 8px;
+        }
+        
+        .trigger-cell span {
+            flex: 1;
+            text-align: left;
+            margin-right: 8px;
+        }
+        
+        .trigger-cell .el-button {
+            flex-shrink: 0;
+        }
+        
+        .threshold-input {
+            flex-shrink: 0;
+            margin-left: 8px;
+        }
+        .trigger-output {
+            padding: 0 10px;
+            min-width: 300px;
+            text-align: left;
+            font-size: 14px;
+            line-height: 32px;
+        }
+        
+        .threshold-selector {
+            display: flex;
+            justify-content: center;
+            padding: 20px 0;
+        }
+        
+        .threshold-selector .el-radio-group {
+            display: grid;
+            grid-template-columns: repeat(4, 1fr);
+            gap: 10px;
+        }
+
+        /* IP配置区域样式 */
+        .ip-config-container {
+            margin: 15px 0;
+        }
+        .ip-config-status {
+            color: #909399;
+            font-size: 14px;
+            margin-top: 5px;
+            text-align: center;
+        }
+    </style>
+</body>
+
+</html>
