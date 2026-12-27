@@ -271,20 +271,21 @@ uint8_t ReadFlashByte(uint32_t address) {
 
 //================================================
 #define LOG_QUEUE_SIZE 300
-history_unit print_log_queue[LOG_QUEUE_SIZE];  // 打印队列
-uint8_t log_write_index = 0;
-uint8_t log_read_index = 0;
-uint8_t log_count = 0;
+static history_unit print_log_queue[LOG_QUEUE_SIZE];
+static uint16_t log_write_index;
+static uint16_t log_read_index;
+static volatile uint16_t log_count;
 
-// 入打印队列函数
+// 中断和前台都可入队。仅在更新队列时保护共享状态。
 void enqueue_log(history_unit* record) {
-    if(log_count < LOG_QUEUE_SIZE) {
-        memcpy(&print_log_queue[log_write_index], record, sizeof(history_unit));
+    uint32_t mask = __get_PRIMASK();
+    __disable_irq();
+    if (log_count < LOG_QUEUE_SIZE) {
+        print_log_queue[log_write_index] = *record;
         log_write_index = (log_write_index + 1) % LOG_QUEUE_SIZE;
         log_count++;
-        // swgPrt("log_count=%d\n",log_count);
-        // swgPrt("record->source=%d\n",record->source);
     }
+    __set_PRIMASK(mask);
 }
 
 // 将history_unit解析为可读字符串
@@ -292,7 +293,10 @@ void enqueue_log(history_unit* record) {
 void parse_history_to_string(history_unit* record, char* output_str, int max_len) {
     uint16_t year;
     uint8_t month, day, hour, minute, second;
-    char temp_str[200];
+    char temp_str[64];
+
+    if (max_len <= 0) return;
+    output_str[0] = 0;  // 未匹配到打印模板时，不能重发上一条
     
     // 转换时间戳
     swgTimestampToTime(record->timestamp, &year, &month, &day, &hour, &minute, &second);
@@ -485,35 +489,28 @@ void parse_history_to_string(history_unit* record, char* output_str, int max_len
     }
 }
 
-// 出队并打印
-
-char gbk_buffer_print[400] = {0};
+// 只有前台出队。发送区由 UART5 持有，格式化和等待 DMA 时不关中断。
 int dequeue_log(void) {
-    static uint8_t finish_flag = 1;
-    if(log_count > 0) {
-        finish_flag = 0;
-        if(log_display){
-            // swgPrt("dequeue_log: log_count=%d\n",log_count);
+    static char gbk_buffer_print[200];
+    static uint8_t begin_ticket = 1;
+
+    if (log_count > 0) {
+        uint32_t mask;
+        parse_history_to_string(&print_log_queue[log_read_index],
+                                gbk_buffer_print, sizeof(gbk_buffer_print));
+        if (gbk_buffer_print[0]) {
+            if (!UART5_PrintText(gbk_buffer_print, begin_ticket)) return 0;
+            begin_ticket = 0;
         }
-        uint8_t current_index = log_read_index;  // 保存当前索引
-        
-        char output_str[200];
-        // 解析历史记录为可读字符串
-        parse_history_to_string(&print_log_queue[current_index], gbk_buffer_print, sizeof(output_str)/sizeof(output_str[0]));
-        UART5_DMA_Send((uint8_t*)gbk_buffer_print, strlen((char*)gbk_buffer_print));//DMA发送如果用局部变量会出现乱码问题
-        
-        // 更新读取索引和计数
+
+        mask = __get_PRIMASK();
+        __disable_irq();
         log_read_index = (log_read_index + 1) % LOG_QUEUE_SIZE;
         log_count--;
+        __set_PRIMASK(mask);
         return 1;
     }
-    else if(finish_flag==0){
-        gbk_buffer_print[0] = '\n';
-        gbk_buffer_print[1] = '\n';
-        gbk_buffer_print[2] = '\0';
-        UART5_DMA_Send((uint8_t*)gbk_buffer_print, strlen((char*)gbk_buffer_print));//DMA发送如果用局部变量会出现乱码问题
-        finish_flag = 1;
-    }
+    if (!begin_ticket && UART5_PrintText("\n\n", 0)) begin_ticket = 1;
     return 0;
 }
 //历史记录打印

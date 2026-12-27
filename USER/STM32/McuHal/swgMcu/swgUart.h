@@ -90,8 +90,11 @@ char swgRT_Rbx(void);//接收一个字节
 void UART4_DMA_Send(uint8_t* buffer, uint32_t size);
 uint8_t UART4_DMA_TX_Completed(void);
 
-// UART5 DMA传输函数
-void UART5_DMA_Send(uint8_t* buffer, uint32_t size);
+// UART5 打印机。只在自检或一批日志的第一行设置打印模式。
+#ifndef PRINTER_USE_ESC_POS
+#define PRINTER_USE_ESC_POS 1
+#endif
+uint8_t UART5_PrintText(const char *text, uint8_t begin_ticket);
 uint8_t UART5_DMA_TX_Completed(void);
 
 // UART6 DMA传输函数 

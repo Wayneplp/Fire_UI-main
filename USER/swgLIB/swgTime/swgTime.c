@@ -128,11 +128,10 @@ void print_current_time(void)
 	uint16_t year;  
 	uint8_t month, day, hour, minute, second;
 	swgTimestampToTime(systemTimestamp, &year, &month, &day, &hour, &minute, &second);
-    char print_buffer[100] = {0};
-    sprintf(print_buffer,"当前时间: %d/%d/%d %02d:%02d:%02d\n",
-           year, month, day, 
-           hour, minute, second);
-    UART5_DMA_Send((uint8_t*)print_buffer, strlen((char*)print_buffer));
+    char print_buffer[64];
+    snprintf(print_buffer, sizeof(print_buffer), "当前时间: %d/%d/%d %02d:%02d:%02d\n",
+             year, month, day, hour, minute, second);
+    UART5_PrintText(print_buffer, 0);
 }
 
 void print_current_time_1(void)

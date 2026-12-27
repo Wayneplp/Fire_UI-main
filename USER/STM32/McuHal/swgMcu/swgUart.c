@@ -721,24 +721,62 @@ void UART5_DMA_Config(void)
     USART_DMACmd(UART5, USART_DMAReq_Tx, ENABLE);
 }
 
-void UART5_DMA_Send(uint8_t* buffer, uint32_t size)
+// UART5 只由前台打印任务使用。DMA 完成前不能复用发送区。
+uint8_t UART5_PrintText(const char *text, uint8_t begin_ticket)
 {
-    // 等待上次发送完成
-    while(DMA_GetCurrDataCounter(DMA1_Stream7) != 0);
-    
-    // 关闭 DMA
-    DMA_Cmd(DMA1_Stream7, DISABLE);
-    while(DMA_GetCmdStatus(DMA1_Stream7) != DISABLE);
-    
-    // 设置内存地址和发送大小
-    DMA1_Stream7->M0AR = (uint32_t)buffer;
-    DMA1_Stream7->NDTR = size;
-    
-    // 清除传输完成标志
-    DMA_ClearFlag(DMA1_Stream7, DMA_FLAG_TCIF7);
-    
-    // 使能 DMA
+#if PRINTER_USE_ESC_POS
+    static const uint8_t setup[] = {
+        0x1B, 0x40,             // ESC @ 初始化
+        0x1C, 0x26,             // FS & 进入中文多字节模式
+        0x1C, 0x53, 0x00, 0x00  // FS S 中文左右间距为零
+    };
+#endif
+    static uint8_t resync;
+    static volatile uint32_t tx_errors;  // 调试时可观察超时或上次传输中断
+    uint32_t prefix = 0;
+    static uint8_t tx[208];    // 最长 200 字节的文本和 8 字节指令
+    uint32_t size;
+    uint16_t start;
+    uint32_t guard = 500000;
+
+    if (text == NULL || *text == 0) return 0;
+    size = strlen(text);
+    if (size > 200) return 0;
+
+    // 115200 8N1 时 208 字节约需 18.1 ms。定时器停走时也要退出。
+    start = swg1ms;
+    while (DMA_GetCmdStatus(DMA1_Stream7) != DISABLE) {
+        if (swgNow1ms(start) >= 25 || --guard == 0) {
+            DMA_Cmd(DMA1_Stream7, DISABLE);
+            tx_errors++;
+            resync = 1;
+            return 0;
+        }
+    }
+
+    // 中途停止可能留下半个汉字。下一次提交时重新初始化打印模式。
+    if (!resync && (DMA_GetCurrDataCounter(DMA1_Stream7) != 0 ||
+        DMA_GetFlagStatus(DMA1_Stream7, DMA_FLAG_TEIF7) != RESET ||
+        DMA_GetFlagStatus(DMA1_Stream7, DMA_FLAG_DMEIF7) != RESET)) {
+        tx_errors++;
+        resync = 1;
+    }
+    DMA_ClearFlag(DMA1_Stream7, DMA_FLAG_TCIF7 | DMA_FLAG_HTIF7 |
+                  DMA_FLAG_TEIF7 | DMA_FLAG_DMEIF7 | DMA_FLAG_FEIF7);
+#if PRINTER_USE_ESC_POS
+    if (begin_ticket || resync) {
+        prefix = sizeof(setup);
+        memcpy(tx, setup, prefix);
+    }
+#else
+    (void)begin_ticket;
+#endif
+    resync = 0;
+    memcpy(tx + prefix, text, size);
+    DMA1_Stream7->M0AR = (uint32_t)tx;
+    DMA1_Stream7->NDTR = prefix + size;
     DMA_Cmd(DMA1_Stream7, ENABLE);
+    return 1;
 }
 
 // UART5 DMA传输完成检查函数
@@ -873,7 +911,7 @@ void swgInitUart5(void)//PD2 ：RX5   PC12 : TX5
 	
 	#if 0
 	while(1){
-		UART5_DMA_Send("0123456789ABCDEF\n",16);
+		UART5_PrintText("0123456789ABCDEF\n", 1);
 		LAMP_TOG;
 		ptn1("hhh");
 		swgDelay1s(1);

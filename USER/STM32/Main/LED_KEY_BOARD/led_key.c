@@ -170,14 +170,32 @@ void self_check_task(void){
 }
 #else
 
-void DMA_print_unit(char* print_buffer){
-    UART5_DMA_Send((uint8_t*)print_buffer, strlen((char*)print_buffer));
+static void DMA_print_unit(const char *text)
+{
+    UART5_PrintText(text, 0);
 }
 
+// 自检按原分隔线宽度分行。每个 GBK 汉字占两列，编号和“号”一起换行。
+#define PRINT_ID_COLUMNS 28
+static char print_buffer[64];
 
-char print_buffer[1000] = {0};
+static void print_append_id(unsigned id)
+{
+    char item[12];
+    int n = snprintf(item, sizeof(item), " %u号", id);
+    size_t used = strlen(print_buffer);
+
+    if (n <= 0 || n >= (int)sizeof(item)) return;
+    if (used + n > PRINT_ID_COLUMNS) {
+        print_buffer[used] = '\n';
+        print_buffer[used + 1] = 0;
+        DMA_print_unit(print_buffer);
+        used = 0;
+    }
+    memcpy(print_buffer + used, item, n + 1);
+}
+
 BOOLEAN self_check_task(void){
-    // char print_buffer[100] = {0};
 	static int Ex_i=0;
 	swgBeginTask;
 	
@@ -196,7 +214,7 @@ BOOLEAN self_check_task(void){
             //==================================================================
             swgDelayXms(200);//直接取100可能会出现时间不准导致200ms才进来
 //						swgPrt("time1:%d\n",swg1ms);
-            DMA_print_unit("\n=========自检开始===========\n");   //打印自检开始
+            UART5_PrintText("\n=========自检开始===========\n", 1);
             print_current_time();
 //						swgPrt("time2:%d\n",swg1ms);
             DMA_print_unit("----------------------------\n");
@@ -204,14 +222,16 @@ BOOLEAN self_check_task(void){
 //						swgPrt("time3:%d\n",swg1ms);
             DMA_print_unit("1、检测在线模块\n");
             swgDelayXms(88);//直接取100可能会出现时间不准导致200ms才进来
-            DMA_print_unit("在线模块ID: \n探测器: ");
+            DMA_print_unit("在线模块ID: \n");
+            Ex_i = 0;
+            strcpy(print_buffer, "探测器: ");
             swgDelayXms(88);//直接取100可能会出现时间不准导致200ms才进来
 //						swgPrt("time4:%d\n",swg1ms);
 //            for(;Ex_i<5;Ex_i++){
 //            swgPrt("xxxx2%d\n",LED_IsOn(LED_SOUND_LIGHT_FAULT));
             for(;Ex_i<Extern_ID_num;Ex_i++){
                 if(ID_Onlinelist[Ex_i]){
-                    sprintf(print_buffer + strlen(print_buffer), " %d号", Ex_i); // 在尾部追加
+                    print_append_id(Ex_i);
                 }
 								if(Ex_i%2==0){
 //									swgPrt("time_end:%d\n",swg1ms);
@@ -221,21 +241,17 @@ BOOLEAN self_check_task(void){
             }
 						Ex_i=0;
 //					swgPrt("time5:%d\n",swg1ms);
-            DMA_print_unit(print_buffer); // 输出所有探测器ID
-						if(strlen(print_buffer)>1000){
-							swgPrt("设备过多，可能会影响4G\n");
-							swgPrt("print_buffer_len:%d\n",strlen(print_buffer));
-						}
+            DMA_print_unit(print_buffer);
 						
 //            swgPrt("xxxx3%d\n",LED_IsOn(LED_SOUND_LIGHT_FAULT));
             swgDelayXms(88);//直接取100可能会出现时间不准导致200ms才进来
-            DMA_print_unit("\n分区控制器: ");
+            DMA_print_unit("\n");
+            strcpy(print_buffer, "分区控制器: ");
             swgDelayXms(88);//直接取100可能会出现时间不准导致200ms才进来
-            print_buffer[0] = '\0';
 //					swgPrt("time6:%d\n",swg1ms);
             for(;Ex_i<ziban_ID_num;Ex_i++){
                 if(can_ziban_data[Ex_i].alive){
-                    sprintf(print_buffer + strlen(print_buffer), " %d号", Ex_i); // 在尾部追加
+                    print_append_id(Ex_i);
                 }
 								if(Ex_i%5==0){
 									swgDelayXms(88);
@@ -244,7 +260,7 @@ BOOLEAN self_check_task(void){
 						Ex_i=0;
 //					swgPrt("time7:%d\n",swg1ms);
             swgDelayXms(88);//直接取100可能会出现时间不准导致200ms才进来
-            DMA_print_unit(print_buffer); // 输出所有分区控制器ID
+            DMA_print_unit(print_buffer);
             swgDelayXms(88);//直接取100可能会出现时间不准导致200ms才进来
             DMA_print_unit("\n");
             swgDelayXms(88);//直接取100可能会出现时间不准导致200ms才进来
@@ -252,32 +268,32 @@ BOOLEAN self_check_task(void){
             swgDelayXms(88);//直接取100可能会出现时间不准导致200ms才进来
             DMA_print_unit("2、探测器及分区控制器状态\n");
             swgDelayXms(88);//直接取100可能会出现时间不准导致200ms才进来
-            sprintf(print_buffer,"探测器设定数量：%d\n",all_default_config.detector_default_num);
+            snprintf(print_buffer, sizeof(print_buffer), "探测器设定数量：%d\n",all_default_config.detector_default_num);
             DMA_print_unit(print_buffer);
             swgDelayXms(88);//直接取100可能会出现时间不准导致200ms才进来
-            sprintf(print_buffer,"分区控制器设定数量：%d\n",all_default_config.ziban_default_num);
+            snprintf(print_buffer, sizeof(print_buffer), "分区控制器设定数量：%d\n",all_default_config.ziban_default_num);
             DMA_print_unit(print_buffer);
             swgDelayXms(88);//直接取100可能会出现时间不准导致200ms才进来
-            sprintf(print_buffer,"灭火器延时设定：%d\n",all_default_config.fire_delay_default_num);
+            snprintf(print_buffer, sizeof(print_buffer), "灭火器延时设定：%d\n",all_default_config.fire_delay_default_num);
             DMA_print_unit(print_buffer);
             swgDelayXms(88);//直接取100可能会出现时间不准导致200ms才进来
             DMA_print_unit("----------------------------\n");
             swgDelayXms(88);//直接取100可能会出现时间不准导致200ms才进来
             DMA_print_unit("----------------------------\n");
-            sprintf(print_buffer,"探测器在线数量：%d\n",zhuban_status[0]);
+            snprintf(print_buffer, sizeof(print_buffer), "探测器在线数量：%d\n",zhuban_status[0]);
             DMA_print_unit(print_buffer);
             swgDelayXms(88);//直接取100可能会出现时间不准导致200ms才进来
-            sprintf(print_buffer,"分区控制器在线数量：%d\n",zhuban_status[1]);
+            snprintf(print_buffer, sizeof(print_buffer), "分区控制器在线数量：%d\n",zhuban_status[1]);
             DMA_print_unit(print_buffer);
             swgDelayXms(88);//直接取100可能会出现时间不准导致200ms才进来
-            sprintf(print_buffer,"探测器故障数量：%d\n",zhuban_status[2]);
+            snprintf(print_buffer, sizeof(print_buffer), "探测器故障数量：%d\n",zhuban_status[2]);
             DMA_print_unit(print_buffer);
             swgDelayXms(88);//直接取100可能会出现时间不准导致200ms才进来
-            sprintf(print_buffer,"报警数量：%d\n",zhuban_status[3]);
+            snprintf(print_buffer, sizeof(print_buffer), "报警数量：%d\n",zhuban_status[3]);
             DMA_print_unit(print_buffer);
 //            swgPrt("xxxx4%d\n",LED_IsOn(LED_SOUND_LIGHT_FAULT));
             swgDelayXms(88);//直接取100可能会出现时间不准导致200ms才进来
-            sprintf(print_buffer,"报警最高等级：%d\n",zhuban_status[4]);
+            snprintf(print_buffer, sizeof(print_buffer), "报警最高等级：%d\n",zhuban_status[4]);
             DMA_print_unit(print_buffer);
             swgDelayXms(88);//直接取100可能会出现时间不准导致200ms才进来
             DMA_print_unit("----------------------------\n");
