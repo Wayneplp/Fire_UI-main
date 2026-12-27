@@ -5,8 +5,11 @@ import webview
 import os
 import sys
 import atexit
+import threading
+from time import monotonic
+from control_state import COMMANDS as _CONTROL_CODES, fire_status as _fire_status
 from queue import Queue, Empty
-from data_storage import DataStorage, MainBoard, History_data
+from data_storage import DataStorage, alarm_flags
 
 import can.interfaces.pcan
 import can.interfaces.pcan.pcan
@@ -84,6 +87,7 @@ logging.getLogger("can.interfaces.socketcan").setLevel(logging.CRITICAL)
 logging.getLogger("can.interfaces.kvaser").setLevel(logging.CRITICAL)
 logging.getLogger("can.detect_available_configs").setLevel(logging.CRITICAL)
 
+
 class CANInterface:
     def __init__(self,data_storage=None):
         self.bus = None
@@ -92,6 +96,8 @@ class CANInterface:
         self.is_connected = False    
         self.data_storage = data_storage
         self.pcan_info = {}
+        self._connection_lock = threading.RLock()
+        self._listener_token = None
         
         # 初始化默认值，即使没有检测到PCAN设备
         self.channel = ''
@@ -100,168 +106,104 @@ class CANInterface:
         self.interface = ''
         self.fd = False  # 默认不使用CAN FD
         
-        # 探测 PCAN 设备
-        self.pcan_info = self.search_pcan_devices()
-        # 如果检测到PCAN设备，设置相应的参数
-        if self.pcan_info:
-            self.channel = self.pcan_info['Channel'] 
-            self.device_name = self.pcan_info['Device_name']
-            self.interface = self.pcan_info['Interface']
-        
         self.data_queue = Queue()   # 用于存放接收到的 CAN 帧（已经整理成 dict）
         self.latest_frame = None   # 用于存放最新解析的 CAN 帧
         
 
-    def search_pcan_devices(self):      # 检测可用的Pcan数量和信息
-        # import os, sys, platform, ctypes, traceback
+    def _select_pcan(self, device, devices):
+        self.channel = device["Channel"]
+        self.device_name = device["Device_name"]
+        self.interface = device["Interface"]
+        self.pcan_info = {**device, "devices": devices}
 
-        # print(">>> ENTER search_pcan_devices")
-        # print("arch:", platform.architecture())
-        # print("exe:", sys.executable)
-        # exe_dir = os.path.dirname(sys.executable) if getattr(sys, "frozen", False) else os.path.abspath(".")
-        # print("exe_dir:", exe_dir)
-
-        # # 1) 确保 exe 目录进入 DLL 搜索路径（必须在 import pcan 前做）
-        # if hasattr(os, "add_dll_directory"):
-        #     os.add_dll_directory(exe_dir)
-
-        # # 2) 直接用 ctypes 测 PCANBasic.dll 能不能加载（一步见生死）
-        # try:
-        #     ctypes.WinDLL("PCANBasic.dll")
-        #     print("PCANBasic.dll: LOAD OK")
-        # except Exception as e:
-        #     print("PCANBasic.dll: LOAD FAIL ->", repr(e))
-        #     print("HINT: 这基本就是位数/依赖/DLL路径问题")
-        #     traceback.print_exc()
-
-        # # 3) 强制导入 python-can 的 pcan 后端（避免冻结裁剪/注册不到）
-        # try:
-        #     import can
-        #     print("python-can version:", can.__version__)
-        #     import can.interfaces.pcan
-        #     import can.interfaces.pcan.pcan
-        #     print("pcan backend import: OK")
-        # except Exception as e:
-        #     print("pcan backend import: FAIL ->", repr(e))
-        #     traceback.print_exc()
-
-        # # 4) 再探测一次
-        # try:
-        #     import can
-        #     configs = can.detect_available_configs()
-        #     print("PCAN configs:", configs)
-        # except Exception as e:
-        #     print("detect_available_configs FAIL ->", repr(e))
-        #     traceback.print_exc()
-
-        # return []
-    
-
-    # ============================================================================
-        configs = can.detect_available_configs() # 获取CAN接口的配置信息
-        pcan_configs = [cfg for cfg in configs if cfg.get("interface") == "pcan"] # 过滤出PCAN接口的配置信息               
-        # print(type(pcan_configs))
-        # pcan_configs里是列表里嵌套字典
-        """
-        pcan_configs字典第一个Pcan默认设置是
-        interface: pcan
-        channel: PCAN_USBBUS1
-        supports_fd: False
-        fd: False
-        controller_number: 0
-        device_id: 255
-        device_name: PEAK-System PCAN USB
-        device_type: 5
-        channel_condition: 2
-        """
-        self.pcan_info = {}             # 先放一个空字典
-        if(len(pcan_configs))==0:       # 如果没有检测到pcan设备直接返回空列表
-            self.channel = ''
-            self.device_name = ''
-            self.interface = ''
-            return self.pcan_info
-        elif(len(pcan_configs))==1:     # 如果检测到一个pcan设备就返回这个设备的信息
-            self.pcan_info['Device_name'] = pcan_configs[0]['device_name']
-            self.pcan_info['Channel'] = pcan_configs[0]['channel']
-            self.pcan_info['Interface']= pcan_configs[0]['interface']
-            self.device_name = self.pcan_info['Device_name']
-            self.channel = self.pcan_info['Channel']
-            self.interface = self.pcan_info['Interface']
-            # print(f"pcan_list",pcan_list)
-            return self.pcan_info
-        else:
-            # 多设备时不 raise，避免应用启动/搜索阶段直接崩掉；取第一个并带 warning
-            first = pcan_configs[0]
-            names = ", ".join(
-                str(c.get("device_name") or c.get("channel") or "?") for c in pcan_configs
-            )
-            warning = (
-                f"检测到{len(pcan_configs)}个 PCAN 设备，已选用第一个"
-                f"（{first.get('device_name', first.get('channel', '?'))}）。"
-                f"全部设备: {names}"
-            )
-            logging.warning(warning)
-            self.pcan_info['Device_name'] = first['device_name']
-            self.pcan_info['Channel'] = first['channel']
-            self.pcan_info['Interface'] = first['interface']
-            self.pcan_info['warning'] = warning
-            self.device_name = self.pcan_info['Device_name']
-            self.channel = self.pcan_info['Channel']
-            self.interface = self.pcan_info['Interface']
+    def search_pcan_devices(self):
+        """仅在未连接时扫描。通道名唯一，同型号 USB 适配器的设备名可能相同。"""
+        with self._connection_lock:
+            if self.is_connected:
+                return self.pcan_info
+            configs = can.detect_available_configs(interfaces=["pcan"])
+            devices = [
+                {"Channel": cfg["channel"],
+                 "Device_name": cfg.get("device_name") or cfg["channel"],
+                 "Interface": "pcan"}
+                for cfg in configs if cfg.get("interface") == "pcan" and cfg.get("channel")
+            ]
+            if not devices:
+                self.pcan_info = {}
+                self.channel = self.device_name = self.interface = ""
+                return {}
+            selected = next((d for d in devices if d["Channel"] == self.channel), devices[0])
+            self._select_pcan(selected, devices)
+            if len(devices) > 1:
+                self.pcan_info["warning"] = f"检测到 {len(devices)} 个 PCAN 通道，请核对所选通道"
             return self.pcan_info
 
-    def connect(self):
-        # 直接判断一下有没有探测到 PCAN：
+    def connect(self, port_name=None):
+        with self._connection_lock:
+            if self.is_connected:
+                return {"status": "Error", "error": "已经连接到 PCAN 设备"}
+            if not self.pcan_info:
+                try:
+                    self.search_pcan_devices()
+                except Exception as e:
+                    return {"status": "Error", "error": f"扫描 PCAN 失败: {e}"}
+            if port_name:
+                devices = self.pcan_info.get("devices", [])
+                device = next((d for d in devices if d["Channel"] == port_name), None)
+                if not device:
+                    # 兼容旧页面传设备名的方式，仅当设备名唯一时接受。
+                    matches = [d for d in devices if d["Device_name"] == port_name]
+                    if len(matches) != 1:
+                        return {"status": "Error", "error": "请重新扫描并选择有效的 PCAN 通道"}
+                    device = matches[0]
+                self._select_pcan(device, devices)
+            return self._open_bus()
+
+    def _open_bus(self):
         if not self.pcan_info:
             return {"status": "Error", "error": "未检测到 PCAN 设备，无法连接"}
-        """连接到 PCAN 设备"""
         try:
-            if self.is_connected:           #self.is_connected 初始值是 False
-                return {"status": "Error", "error": "已经连接到 PCAN 设备"}
-            
-            # 使用 python-can 库连接到 PCAN 设备
             self.bus = can.Bus(
-                channel=self.channel,
-                interface=self.interface,
-                bitrate=self.bitrate,
-                fd=self.fd
+                channel=self.channel, interface=self.interface, bitrate=self.bitrate, fd=self.fd
             )
             self.is_connected = True
-            # --------------------------------------第一个print-----------
-            print(f"已连接到 PCAN 设备: {self.device_name}，通道: {self.channel}，波特率: {self.bitrate},Pcan已连接")
-            
-            # 启动CAN消息监听
-            self.start_notifier()
-            
+            listener = self.start_notifier()
+            if listener.get("status") != "Connected":
+                raise RuntimeError(listener.get("error") or "CAN 接收监听器启动失败")
+            logger.info("PCAN 已连接 %s (%s)", self.device_name, self.channel)
             return {"status": "Connected"}
-        except Exception as e:
-            return {"status": "Error", "error": str(e)}
+        except Exception as exc:
+            self.disconnect()
+            return {"status": "Error", "error": str(exc)}
 
-    def disconnect(self):               # 断开与 PCAN 设备的连接
-        print(f" 开始断开CAN连接，当前状态：is_connected={self.is_connected}, notifier={self.notifier}, bus={self.bus}")
-        try:
-            # 无论是否连接，都尝试关闭资源
-            if self.notifier:
-                print("DEBUG: 停止Notifier")
-                self.notifier.stop()        # 停止Notifier
-                self.notifier = None        # 清空notifier引用
-            if self.bus:
-                print("DEBUG: 关闭Bus")
-                self.bus.shutdown()         # 关闭总线连接
-                self.bus = None             # 清空bus引用
-            print(f"DEBUG: 已断开与 PCAN 设备: {self.device_name} 的连接")
-            return {"status": "Disconnected"}
-        except Exception as e:
-            print(f"DEBUG: 断开CAN连接时发生异常: {e}")
-            import traceback
-            traceback.print_exc()
-            return {"status": "Error", "error": str(e)}
-        finally:
-            # 重置所有状态
-            # 不管上面有没有抛异常，都强制认为逻辑上“别再用这个连接了”
+    def disconnect(self):
+        with self._connection_lock:
             self.is_connected = False
-            self.reader = None
-    
+            self._listener_token = None
+            errors = []
+            for instance, method in ((self.notifier, "stop"), (self.bus, "shutdown")):
+                if instance is not None:
+                    try:
+                        getattr(instance, method)()
+                    except Exception as exc:
+                        errors.append(str(exc))
+            self.notifier = self.bus = self.reader = None
+            if self.data_storage is not None:
+                self.data_storage.mark_all_boards_offline()
+            if errors:
+                return {"status": "Error", "error": "；".join(errors)}
+            return {"status": "Disconnected"}
+
+    def _check_receiver(self):
+        """接收线程报告错误后立刻失效本会话数据，不让发送端继续使用旧状态。"""
+        with self._connection_lock:
+            error = getattr(self.notifier, "exception", None)
+            if self.is_connected and isinstance(error, Exception):
+                logger.error("PCAN 接收异常，断开连接: %s", error)
+                self.disconnect()
+                return str(error)
+            return None
+
     def start_notifier(self):   # 启动通知器以接收 CAN 帧
         """启动 CAN 消息监听（异步接收线程）"""
         if not self.is_connected:
@@ -274,7 +216,11 @@ class CANInterface:
             # 启动Notifier
             # self.notifier = can.Notifier(self.bus, [回调函数])
             # 回调函数在收到CAN消息时被调用
-            self.notifier = can.Notifier(self.bus, [self.on_can_msg])
+            token = self._listener_token = object()
+            def receive(msg):
+                if self._listener_token is token:
+                    self.on_can_msg(msg)
+            self.notifier = can.Notifier(self.bus, [receive])
             #----------------------------------------------第二个print-----------
             print("Notifier 已启动，开始接收 CAN 帧")
             # print(f"DEBUG: Notifier对象: {self.notifier}")
@@ -293,73 +239,37 @@ class CANInterface:
 
   #------------------------------------------------------------------------------------------------------------------------------------------------      
     def on_can_msg(self, msg):# 接收层：CAN 收到一帧 msg 时自动回调
+        received_at = monotonic()
         if DEBUG_CAN:
             logger.debug("收到CAN帧: %s", msg)
         parsed = self._parse_can_frame(msg)
         if parsed is not None:
             if DEBUG_CAN:
                 logger.debug("解析后的CAN帧: %s", parsed)
-            self.process_parsed_frame(parsed)
+            self.process_parsed_frame(parsed, received_at)
         elif DEBUG_CAN:
             logger.debug("CAN帧解析失败: %s", msg)
 
-    def _parse_can_frame(self, msg): #解析CAN的信号了
-        #  0x 手动加16进制的前缀
-        #  {msg.arbitration_id:08X} → 格式化成 8 位的十六进制（大写） 
-        #  0  不足补零
-        #  8 总宽度8位
-        #  X 十六进制大写
-        # --------------------------------------第三个print---------------
-        print(f"开始解析CAN帧: ID=0x{msg.arbitration_id:08X}, DLC={msg.dlc}, 数据={[hex(b) for b in msg.data]}, 扩展ID={msg.is_extended_id}")
-        # 1）过滤错误帧 / 远程帧
-        if msg.is_error_frame or msg.is_remote_frame:
-            print(f"DEBUG: 过滤错误帧/远程帧")
-            return None   
-        # 2）保证长度 = 8
-        if msg.dlc != 8:
-            print(f"DEBUG: 帧长度不等于8，跳过")
-            return None 
-        # 3）解析 ID：cmd | board_id | 0xF5 | ex_id
-        #  CAN ID 是32bit的 | cmd(8bit) | board_id(8bit) | fixed(8bit) | ex_id(8bit) |
+    def _parse_can_frame(self, msg):
+        """只处理扩展 ID 为 cmd | board_id | F5 | ex_id 的 8 字节数据帧。"""
+        if (msg.is_error_frame or msg.is_remote_frame or not msg.is_extended_id
+                or msg.dlc != 8 or len(msg.data) != 8):
+            return None
         can_id = msg.arbitration_id
-        cmd     = (can_id >> 24) & 0xFF
-        board_id= (can_id >> 16) & 0xFF
-        fixed   = (can_id >> 8)  & 0xFF
-        ex_id   = can_id & 0xFF
-
-        print(f"解析ID: cmd=0x{cmd:02X}, board_id=0x{board_id:02X}, fixed=0x{fixed:02X}, ex_id=0x{ex_id:02X}")
-        
-        # 固定帧的判断
-        if fixed != 0xF5:
-            print(f"DEBUG: 固定字节不是0xF5，跳过")
+        if ((can_id >> 8) & 0xFF) != 0xF5:
             return None
-
-        # 4）解析数据部分
-        if len(msg.data) != 8:
-            print(f"DEBUG: 数据长度不等于8，跳过")
+        cmd = (can_id >> 24) & 0xFF
+        ex_id = can_id & 0xFF
+        # 0x02 子板从 1 编号。末字节为零的是上位机控制，不参与心跳和分区报警。
+        if cmd == 0x02 and ex_id == 0:
             return None
-        data_list = list(msg.data)
-        print(f"解析数据，数据列表: {[hex(b) for b in data_list]}")
-
-        # # 这里直接转成 “0xXX” 字符串
-        # frame = {
-        #     'frame_type'    : f"0x{cmd:02X}",
-        #     'main_board_id' : f"0x{board_id:02X}",
-        #     'sub_board_id'  : f"0x{ex_id:02X}",
-        #     'data'          : [f"0x{b:02X}" for b in data_list],
-        # }
-
-        frame = {
-            'frame_type': cmd,          # int，例如 0x01
-            'main_board_id': board_id,  # int，例如 0x05
-            'sub_board_id': ex_id,      # int，例如 0x01
-            'data': data_list           # [int, int, ...]
+        return {
+            "frame_type": cmd,
+            "main_board_id": (can_id >> 16) & 0xFF,
+            "sub_board_id": ex_id,
+            "data": list(msg.data),
         }
-        return frame
 
-
-
-    
     def get_all_mainboard_status(self):
         """获取所有主板状态"""
         return self.data_storage.get_all_mainboard_status()
@@ -385,15 +295,12 @@ class CANInterface:
             logging.error(f"获取探测器状态失败: {str(e)}")
             print(f"获取探测器状态失败: {str(e)}")
             return []
-    def process_parsed_frame(self, parsed):#接收解析层的数据(parsed)，更新最新状态，并入队
+    def process_parsed_frame(self, parsed, received_at=None):
         # 1）更新最新帧（应用层最重要的功能）
         self.latest_frame = parsed
-         # 2）喂给 DataStorage（如果有
+        # 2）更新数据快照；帧调试信息由 on_can_msg 统一记录
         if self.data_storage is not None:
-            print(f"更新DataStorage: {parsed}")
-            print(f"----------------------------------------------------------------结束解析--------------------------------------------------------------------")
-
-            self.data_storage.update_data(parsed)
+            self.data_storage.update_data(parsed, received_at)
         # 3）入队，让其他线程/UI 可以取（限制队列长度，防止长期运行内存膨胀）
         while self.data_queue.qsize() >= CAN_QUEUE_MAX:
             try:
@@ -402,73 +309,52 @@ class CANInterface:
                 break
         self.data_queue.put(parsed)
     
-    def send_can_frame(self, main_board_id, msg_type, data):
-        """按 STM32 网页控制协议发送 CAN 扩展帧。
+    def send_can_frame(self, main_board_id, msg_type, data, revision=None):
+        """只允许该版主板支持的整体控制，直接调用底层发送也要检查会话状态。"""
+        if msg_type != 0x02 or not data or any(data[1:]):
+            return {"status": "Error", "message": "不支持此控制帧或单路控制"}
+        command = next((name for name, code in _CONTROL_CODES.items() if code == data[0]), None)
+        if not command:
+            return {"status": "Error", "message": "不支持此控制命令"}
+        with self._connection_lock:
+            self._check_receiver()
+            if not self.is_connected or self.bus is None or self.data_storage is None:
+                return {"status": "Error", "message": "PCAN 未连接"}
+            if type(main_board_id) is not int or not 0 <= main_board_id <= 255:
+                return {"status": "Error", "message": "主机编号无效"}
+            try:
+                can_id = (msg_type << 24) | (main_board_id << 16) | (0xF5 << 8)
+                msg = can.Message(
+                    arbitration_id=can_id,
+                    data=[_CONTROL_CODES[command]] + [0] * 7,
+                    is_extended_id=True,
+                )
+                blocked = self.data_storage.send_control(
+                    main_board_id, command, revision, lambda: self.bus.send(msg)
+                )
+                if blocked:
+                    return {"status": "Error", "message": blocked}
+                logger.info("已向主机 %s 发送 %s 指令，等待主板上报", main_board_id, command)
+                return {"status": "OK"}
+            except Exception as exc:
+                return {"status": "Error", "message": str(exc)}
 
-        ExtId 高字节为 msg_type；Data[0]/Data[1] 为控制参数。
-        """
-        if not self.is_connected or self.bus is None:
-            return {'status': 'Error', 'message': 'PCAN 未连接，无法发送命令'}
-        try:
-            payload = list(data[:8]) + [0x00] * 8
-            payload = payload[:8]
-            can_id = (msg_type << 24) | (main_board_id << 16) | (0xF5 << 8)
-            msg = can.Message(
-                arbitration_id=can_id,
-                data=payload,
-                is_extended_id=True,
-            )
-            self.bus.send(msg)
-            print(
-                f"发送CAN控制: id=0x{can_id:08X}, "
-                f"msg_type=0x{msg_type:02X}, data={[hex(b) for b in payload]}"
-            )
-            return {'status': 'OK'}
-        except Exception as e:
-            print(f"发送CAN控制命令失败: {e}")
-            return {'status': 'Error', 'message': str(e)}
-
-    def send_web_control(self, main_board_id, command, param1=0, param2=0):
-        """STM32 网页 CAN 控制协议封装。
-
-        msg_type 0x00: 锁控制 web_control_lock(Data[0], 1-Data[1])
-        msg_type 0x01: 网页触发 web_trig(Data[0], Data[1])
-        msg_type 0x02: 系统状态 Data[0]=0手动/1自动/2灭火器开/3灭火器关/6复位
-        """
+    def send_web_control(self, main_board_id, command, param1=0, param2=0, revision=None):
+        """0x02 Data[0] 选择动作，主板不会按 Data[1] 区分灭火器路号。"""
         command = str(command).lower()
-        if command == 'manual':
-            return self.send_can_frame(main_board_id, 0x02, [0x00, 0x00])
-        if command == 'auto':
-            return self.send_can_frame(main_board_id, 0x02, [0x01, 0x00])
-        if command == 'fire_on':
-            return self.send_can_frame(main_board_id, 0x02, [0x02, param1 & 0xFF])
-        if command == 'fire_off':
-            return self.send_can_frame(main_board_id, 0x02, [0x03, param1 & 0xFF])
-        if command == 'reset':
-            return self.send_can_frame(main_board_id, 0x02, [0x06, 0x00])
-        if command == 'lock':
-            return self.send_can_frame(main_board_id, 0x00, [param1 & 0xFF, param2 & 0xFF])
-        if command == 'trigger':
-            return self.send_can_frame(main_board_id, 0x01, [param1 & 0xFF, param2 & 0xFF])
-        return {'status': 'Error', 'message': f'未知控制命令: {command}'}
+        if command not in _CONTROL_CODES or param1 != 0 or param2 != 0:
+            return {"status": "Error", "message": "不支持此控制命令或单路控制"}
+        return self.send_can_frame(main_board_id, 0x02, [_CONTROL_CODES[command], 0], revision)
 
 
-# if __name__ == "__main__":
-#     can_interface = CANInterface()              #can初始化
-#     connect_result = can_interface.connect()    #连接pcan设备
-#     if connect_result['status'] == "OK":        #连接成功
-#         print("开始接收CAN数据，按 Ctrl+C 停止...")
-#         try:
-#             while True:
-#                 if not can_interface.data_queue.empty():
-#                     frame = can_interface.data_queue.get()
-#                     # print(f"Received CAN Frame: {frame}")
-#         except KeyboardInterrupt:
-#             print("Stopping CAN interface...")
-#         finally:
-#             can_interface.disconnect()
-#     else:
-#         print(f"Failed to connect to PCAN device: {connect_result['error']}")
+def _overall_alarm_text(value):
+    """0x01 D4 / 0x03 D2 是单个等级码，与五个分项的报警位不同。"""
+    if 1 <= value <= 3:
+        return f"{value}级预警"
+    if value == 4:
+        return "4级报警"
+    return f"未知报警码 0x{value:02X}"
+
 
 class Can_Api():
     def __init__(self):
@@ -526,8 +412,8 @@ class Can_Api():
         return self.notes
     def search_pcan_devices(self):          #搜索可用串口
         return self.can_interface.search_pcan_devices()
-    def connect_can(self):                  #"""前端调用：连接 PCAN"""
-        result = self.can_interface.connect()  # 就是 connect() 里返回的那个 dict
+    def connect_can(self, port_name=None):
+        result = self.can_interface.connect(port_name)
         if result["status"] == "Connected":
            self.current_port =  self.can_interface.pcan_info['Channel']
         return {
@@ -539,233 +425,158 @@ class Can_Api():
     
     def disconnect_can(self):               #  """前端调用：断开 PCAN"""
         result = self.can_interface.disconnect()
-        try:
-            # 标离线，但保留曾接入主机，列表不清空
-            self.data_storage.mark_all_boards_offline()
-        except Exception as e:
-            logger.warning("断开后标记主机离线失败: %s", e)
+        self.current_port = None
         return{
             "status": result["status"],
             "is_connected":self.can_interface.is_connected,
-            "current_port": None
+            "current_port": None,
+            "error": result.get("error"),
         }
 
 
     def get_can_status(self):               #"""前端调用：查看连接状态 + 设备信息"""
+        error = self.can_interface._check_receiver()
+        if not self.can_interface.is_connected:
+            self.current_port = None
         return {
             "is_connected": self.can_interface.is_connected,
-            "pcan_info": self.can_interface.pcan_info
+            "pcan_info": self.can_interface.pcan_info,
+            "error": error,
         }
 
-    def getHostProblem(self,hostStatus):
-        
-        # 有故障/警报，或主板离线，都进故障栏（返回独立副本，避免与 hostStatus 共享引用）
-        hostProblems = []
+    def getHostProblem(self, hostStatus):
+        """和首页卡片共用汇总，分区触发可在主板报警等级为 0 时独立报火警。"""
+        problems = []
         for host in hostStatus or []:
-            is_offline = bool(host.get('is_offline')) or host.get('status') == '离线'
-            if not (
-                is_offline
-                or host.get('faultCount', 0) > 0
-                or host.get('alertLevel', 0) > 0
-                or host.get('alertCount', 0) > 0
-            ):
-                continue
-
+            offline = bool(host.get("is_offline")) or host.get("status") == "离线"
+            fire = bool(host.get("is_fire_alarm")) or host.get("status") == "火警"
+            faults = int(host.get("faultCount") or 0)
+            alerts = int(host.get("alertCount") or 0)
+            level = int(host.get("alertLevel") or 0)
             descriptions = []
-            if is_offline:
-                descriptions.append('主板离线')
+            if offline:
+                descriptions.append("主板离线")
+                faults -= 1  # 统计内已含主板离线
+            if fire and not offline:
+                descriptions.append("火警")
+            if level > 0:
+                descriptions.append(_overall_alarm_text(level))
+            if alerts > 0:
+                descriptions.append(f"{alerts} 条告警")
+            if faults > 0:
+                descriptions.append(f"{faults} 个故障")
+            if descriptions:
+                problems.append({
+                    **{key: host.get(key) for key in (
+                        "hostname", "zhujiid", "sensorCount", "faultCount", "alertCount",
+                        "alertLevel", "status",
+                    )},
+                    "is_offline": offline,
+                    "problem": "；".join(descriptions),
+                    "severity": "alert" if fire or alerts or level else "fault",
+                })
+        return problems
 
-            if host.get('alertLevel', 0) > 0:
-                descriptions.append(f'最高警报级别{host["alertLevel"]}')
-
-            if host.get('alertCount', 0) > 0:
-                descriptions.append(f'出现{host["alertCount"]}个警报')
-
-            # 离线已单独写「主板离线」，其余故障数扣 1，避免「出现1个故障」重复指同一条
-            extra_faults = int(host.get('faultCount', 0) or 0)
-            if is_offline:
-                extra_faults = max(0, extra_faults - 1)
-            if extra_faults > 0:
-                descriptions.append(f'出现{extra_faults}个故障')
-
-            item = {
-                'hostname': host.get('hostname'),
-                'zhujiid': host.get('zhujiid'),
-                'sensorCount': host.get('sensorCount', 0),
-                'faultCount': host.get('faultCount', 0),
-                'alertCount': host.get('alertCount', 0),
-                'alertLevel': host.get('alertLevel', 0),
-                'status': host.get('status'),
-                'is_offline': is_offline,
-                'problem': '；'.join(descriptions) if descriptions else '主板离线',
-                'severity': 'alert' if host.get('alertLevel', 0) > 0 else 'fault',
-            }
-            hostProblems.append(item)
-
-        return hostProblems
-    
-    def getFaults(self,detectors):  # 获得探测器的各种报错
-        
+    def getFaults(self, detectors):
+        """每台探测器保留总体等级，五个分项分别合并 0x03 位掩码与 0x05 标志。"""
         faults = []
+        channels = (
+            ("CO", "coAlarmLevel", "coRiseAlarm", "coExceedAlarm"),
+            ("烟雾", "smokeAlarmLevel", "smokeDetected", "smokeExceedAlarm"),
+            ("温度", "tempAlarmLevel", "tempRiseAlarm", "tempExceedAlarm"),
+            ("VOC", "vocAlarmLevel", "vocRiseAlarm", "vocExceedAlarm"),
+            ("氢气", "hydrogenAlarmLevel", "h2RiseAlarm", "h2ExceedAlarm"),
+        )
+        statuses = {
+            1: ("warning", "灭火器启动"), 2: ("fault", "传感器故障"),
+            3: ("fault", "硬件故障"), 4: ("info", "探测器初始化"),
+        }
         for detector in detectors:
-
-            if detector['faultStatus'] == 3:
-                faults.append({
-                    'name': f'探测器{detector["detectorId"]}',
-                    'description': '硬件故障'
-                })
-
-            if detector['alarmLevel'] > 0:
-                faults.append({
-                    'name': f'探测器{detector["detectorId"]}',
-                    'description': f'警报级别: {detector["alarmLevel"]}'
-                })
-
-            if detector['coAlarmLevel'] > 0:
-                faults.append({
-                    'name': f'探测器{detector["detectorId"]}',
-                    'description': f'CO警报级别: {detector["coAlarmLevel"]}'
-                })
-
-            if detector['smokeAlarmLevel'] > 0:
-                faults.append({
-                    'name': f'探测器{detector["detectorId"]}',
-                    'description': f'烟雾级别: {detector["smokeAlarmLevel"]}'
-                })
-
-            if detector['tempAlarmLevel'] > 0:
-                faults.append({
-                    'name': f'探测器{detector["detectorId"]}',
-                    'description': f'温度级别: {detector["tempAlarmLevel"]}'
-                })
-
-            if detector['vocAlarmLevel'] > 0:
-                faults.append({
-                    'name': f'探测器{detector["detectorId"]}',
-                    'description': f'VOC级别: {detector["vocAlarmLevel"]}'
-                })
-
-            if detector['hydrogenAlarmLevel'] > 0:
-                faults.append({
-                    'name': f'探测器{detector["detectorId"]}',
-                    'description': f'氢气级别: {detector["hydrogenAlarmLevel"]}'
-                })
-
-            # 添加警报数据 (0x05帧)
-            if detector['tempRiseAlarm']:
-                faults.append({
-                    'name': f'探测器{detector["detectorId"]}',
-                    'description': '温度上升警报'
-                })
-
-            if detector['tempExceedAlarm']:
-                faults.append({
-                    'name': f'探测器{detector["detectorId"]}',
-                    'description': '温度超标警报'
-                })
-
-            if detector['smokeDetected']:
-                faults.append({
-                    'name': f'探测器{detector["detectorId"]}',
-                    'description': '检测到烟雾'
-                })
-
-            if detector['smokeExceedAlarm']:
-                faults.append({
-                    'name': f'探测器{detector["detectorId"]}',
-                    'description': '烟雾超标警报'
-                })
-
-            if detector['coRiseAlarm']:
-                faults.append({
-                    'name': f'探测器{detector["detectorId"]}',
-                    'description': 'CO上升警报'
-                })
-
-            if detector['coExceedAlarm']:
-                faults.append({
-                    'name': f'探测器{detector["detectorId"]}',
-                    'description': 'CO超标警报'
-                })
-
-            if detector['h2RiseAlarm']:
-                faults.append({
-                    'name': f'探测器{detector["detectorId"]}',
-                    'description': '氢气上升警报'
-                })
-
-            if detector['h2ExceedAlarm']:
-                faults.append({
-                    'name': f'探测器{detector["detectorId"]}',
-                    'description': '氢气超标警报'
-                })
-
-            if detector['vocRiseAlarm']:
-                faults.append({
-                    'name': f'探测器{detector["detectorId"]}',
-                    'description': 'VOC上升警报'
-                })
-
-            if detector['vocExceedAlarm']:
-                faults.append({
-                    'name': f'探测器{detector["detectorId"]}',
-                    'description': 'VOC超标警报'
-                })
-                
-        
-        # faults.append({
-        #             'name': f'探测器4',
-        #             'description': 'VOC超标警报'
-        #         })
-                
+            if not detector.get("isOnline"):
+                continue
+            source = {"name": f'探测器{detector["detectorId"]}', "detectorId": detector["detectorId"]}
+            if detector.get("hasStatus"):
+                status = detector.get("faultStatus")
+                if status in statuses:
+                    severity, text = statuses[status]
+                    faults.append({**source, "level": severity, "faultStatus": status, "description": text})
+                level = detector.get("alarmLevel")
+                if level:
+                    faults.append({**source, "level": "warning", "alarmLevel": level,
+                                   "isFire": level == 4, "description": _overall_alarm_text(level)})
+            for sensor, level_key, rise_key, exceed_key in channels:
+                mask = (detector.get(level_key) or 0) if detector.get("hasStatus") else 0
+                exceeded = bool(detector.get("hasAlarms") and detector.get(exceed_key))
+                parts = [sensor + alarm_flags(mask)] if mask else []
+                if detector.get("hasAlarms") and detector.get(rise_key):
+                    parts.append("检测到烟雾" if sensor == "烟雾" else sensor + "上升警报")
+                if exceeded:
+                    parts.append(sensor + "超标警报")
+                if parts:
+                    faults.append({**source, "level": "warning", "sensor": sensor, "alarmMask": mask,
+                                   "exceeded": exceeded, "isFire": bool(mask) and sensor in ("温度", "烟雾"),
+                                   "description": "，".join(parts)})
         return faults
 
     @staticmethod
     def _fault_dedupe_key(item):
-        """把两套故障源压成可比对的 key，避免中间栏同一问题出现两次。"""
-        import re
-        name = str((item or {}).get("name") or "").strip()
-        desc = str((item or {}).get("description") or "").strip()
-        blob = f"{name} {desc}"
-
-        det = re.search(r"探测器\s*(\d+)", blob)
-        ctrl = re.search(r"(?:分区)?控制器\s*(\d+)", blob)
-
-        kinds = []
-        for token in (
-            "离线", "硬件故障", "硬件", "手动报警", "主电", "备电",
-            "CAN1", "CAN2", "烟雾", "温度", "CO", "VOC", "氢气",
-            "超标", "上升", "检测到烟雾", "警报", "故障",
-        ):
-            if token in blob:
-                kinds.append(token)
-        kind = "|".join(kinds) if kinds else desc
-
-        if det:
-            return f"d:{det.group(1)}:{kind}"
-        if ctrl:
-            return f"c:{ctrl.group(1)}:{kind}"
-        if "手动报警" in blob:
-            return "manual"
-        if "主电" in blob or "备电" in blob:
-            return f"power:{kind}"
-        if "CAN1" in blob or "CAN2" in blob:
-            return f"can:{kind}"
-        return f"x:{name}|{desc}"
+        """按协议中的设备、输入、通道关联事件，避免用中文关键词猜测来源。"""
+        event = item.get("type"), item.get("param0")
+        if event == (1, 33):
+            return "zone", item["id"]
+        if "zoneInput" in item:
+            return "zone", item["zoneInput"]
+        detector = item.get("detectorId")
+        if detector is not None:
+            sensor = item.get("sensor") or {
+                (1, 51): "温度", (1, 52): "烟雾", (2, 1): "CO", (2, 2): "氢气", (2, 3): "VOC",
+            }.get(event)
+            if sensor:
+                return "sensor", detector, sensor
+            if event in ((1, 53), (1, 0x53)) or "alarmLevel" in item:
+                return "overall", detector
+            if event == (4, 0) or "faultStatus" in item:
+                return "status", detector, item.get("faultStatus", item.get("param1"))
+        return "other", item.get("name"), item.get("description")
 
     def merge_host_faults(self, detector_faults, active_faults):
-        """active_faults（0x10 当前表）优先，探测器现场状态补缺并去重。"""
-        merged = []
-        seen = set()
-        for item in list(active_faults or []) + list(detector_faults or []):
-            if not isinstance(item, dict):
+        """同源事件保留最近的时间和编码。不同的未清报警位另行标注。"""
+        merged = {}
+        event_values = {}
+        for event in active_faults or []:
+            row = dict(event)
+            row["isFire"] = event.get("type") == 1 or (
+                event.get("type") == 3 and event.get("id") == 0
+                and event.get("param0") == 2 and event.get("param1") == 1
+            )
+            key = self._fault_dedupe_key(row)
+            if key[0] == "sensor" and event.get("param1"):
+                event_values.setdefault(key, set()).add(event["param1"])
+            merged[key] = row
+
+        for row in detector_faults or []:
+            key = self._fault_dedupe_key(row)
+            event = merged.get(key)
+            if event is None:
+                merged[key] = row
                 continue
-            key = self._fault_dedupe_key(item)
-            if key in seen:
-                continue
-            seen.add(key)
-            merged.append(item)
-        return merged
+            combined = {**event, **row, "isFire": event.get("isFire") or row.get("isFire", False)}
+            if key[0] == "overall" and event["isFire"] and not row["isFire"]:
+                combined["description"] += "（另有主板火警事件）"
+            merged[key] = combined
+
+        for key, values in event_values.items():
+            row = merged[key]
+            # 氢气事件携带的是超标标志，其余四项才携带低、中、高报警位。
+            if key[2] == "氢气":
+                if not row.get("exceeded", row["param1"]):
+                    row["description"] += "（事件上报氢气超标）"
+            else:
+                values.discard(row.get("alarmMask", row["param1"]))
+                if values:
+                    labels = "、".join(alarm_flags(value) for value in sorted(values))
+                    row["description"] += f"（事件上报{labels}）"
+        return list(merged.values())
 
     def get_all_hosts(self):
         whole = {}
@@ -774,70 +585,106 @@ class Can_Api():
         whole['hostProblems'] = self.getHostProblem(whole['hostStatus'])
         return whole
 
+    @staticmethod
+    def _format_detector(row):
+        row["name"] = f'探测器{row["detectorId"]}'
+        row["signal"] = str(row["signalStrength"]) if row["hasStatus"] else "—"
+        if not row["hasValues"]:
+            for key in ("temperature", "co", "smoke", "voc", "hydrogen"):
+                row[key] = "—"
+            return
+
+        # 沿用原倍率及单位；未收到 0x04 时不可把初始零值当作测量结果。
+        row["temperature"] = f'{max(row["temperature"] - 40, 0)}℃'
+        row["co"] = f'{row["coValue"] / 10:.1f}ppm'
+        row["smoke"] = f'{row["smokeValue"] / 1000:.3f}dbm'
+        row["voc"] = f'{row["vocValue"] * 10}ppm'
+        row["hydrogen"] = f'{row["hydrogenValue"] * 10}ppm'
+
+    @staticmethod
+    def _add_board_summary(board, problems):
+        """补齐主板尚无明细的上报，不让预警、初始化或灭火器启动掩盖独立火警。"""
+        if not board["has_board_status"]:
+            return
+        level = board["boardAlertLevel"]
+        if board["outputs"][2] and level != 4 and not any(p.get("isFire") for p in problems):
+            problems.append({"name": "主板火警", "level": "warning", "isFire": True,
+                             "description": "主板火警指示有效，触发来源未上报"})
+
+        # 板端总数包含启动和初始化，按与首页相同的口径只补尚未解释的部分。
+        missing = board["unexplainedFaultCount"]
+        if missing:
+            problems.append({"name": "主板汇总", "level": "fault",
+                             "description": f"尚缺 {missing} 台探测器的故障明细"})
+
+        known = {p["detectorId"] for p in problems if p["level"] == "warning"
+                 and p.get("detectorId") is not None and p.get("faultStatus") != 1}
+        count = board["boardAlertCount"]
+        parts = []
+        if count > len(known):
+            parts.append(f"主板上报 {count} 台探测器告警，尚缺 {count - len(known)} 台明细")
+        if level and not any(p.get("alarmLevel") == level for p in problems):
+            parts.append("主板上报" + _overall_alarm_text(level))
+        if parts:
+            problems.append({"name": "主板汇总", "level": "warning", "isFire": level == 4,
+                             "description": "，".join(parts)})
+
     def get_host_data(self, hid):
-        # 取出指定hid主机的所有数据信息
-        host_data = self.can_interface.data_storage.get_all_mainboard_status(hid)
-        if not host_data:               #做host_data[0]的空检查
-            return {}  # 或者返回一个带错误信息的结构
-        xhost = host_data[0]            # ★★ 把这一行加回来
+        """按主机返回同一份快照，模式和输出只采用未过期的主板数据。"""
+        if isinstance(hid, str) and hid.isdecimal():
+            hid = int(hid)
+        if type(hid) is not int or not 0 <= hid <= 255:
+            return {}
+        rows, detectors, subboards, active = self.data_storage.get_host_snapshot(hid, self.can_interface.is_connected)
+        if not rows or rows[0]["status"] == "未知":
+            return {}
+        board = rows[0]
 
-          # 现在确保有数据才访问[0]
-        selectedHostInfo = {}
-        selectedHostInfo['onlineSensors'] = int(xhost['sensorCount'])
-        selectedHostInfo['problemCount'] = int(xhost['faultCount']) + int(xhost['alertCount'])
-        selectedHostInfo['alertLevel'] = int(xhost['alertLevel'])        
-        
-        detectors = self.can_interface.data_storage.get_all_detector_status(hid)
+        realtime = self.getFaults(detectors)
+        for row in detectors:
+            self._format_detector(row)
+        for row in subboards:
+            row["id"] = f'分区控制器{row["subboardId"]}'
+            row["signal"] = str(row["signalStrength"]) if row["hasStatus"] else "—"
+            if row["hasStatus"]:
+                for index, triggered in enumerate(row["inputs"], start=1):
+                    if triggered:
+                        # 0x10 分区事件的 ID 为分区号 * 3 + 从 0 开始的输入编号。
+                        realtime.append({
+                            "name": "警报", "level": "warning", "isFire": True,
+                            "zoneInput": row["subboardId"] * 3 + index - 1,
+                            "description": f'{row["subboardId"]}号分区{index}号警报',
+                        })
 
-        for detector in detectors:
-            detector['name'] = f'探测器{detector["detectorId"]}'  
-            detector['signal'] = f'{detector["signalStrength"]}'            
-            detector['temperature'] = f'{max(detector["temperature"]-40, 0)}℃'  
-            detector['co'] = f'{detector["coValue"]*0.1}ppm'     
-            detector['smoke'] = f'{(detector["smokeValue"]*0.001):.3f}dbm'  
-            detector['voc'] = f'{detector["vocValue"]*10}ppm'     
-            detector['hydrogen'] = f'{detector["hydrogenValue"]*10}ppm'         
-                                                 
-        currentHostFaults = self.merge_host_faults(
-            self.getFaults(detectors),
-            self.data_storage.get_active_faults_list(hid),
-        )
-
-        # PC 侧判定主板离线 → 确保详情故障栏有「主板离线」（active_faults 已同步时通常已有）
-        if xhost.get('status') == '离线' or xhost.get('is_offline'):
-            offline_item = {"name": "故障", "description": "主板离线"}
-            if not any(
-                isinstance(f, dict) and "主板离线" in str(f.get("description", ""))
-                for f in currentHostFaults
-            ):
-                currentHostFaults = [offline_item] + list(currentHostFaults)
-
-        # 顶部总数
-        selectedHostInfo["problemCount"] = len(currentHostFaults)
-
-        # print(111,currentHostFaults)
-        
-        host = {}
-        host['selectedHostInfo'] = selectedHostInfo
-        host['detectors'] = detectors
-        #host['subboards'] = self.serial_interface.data_storage.get_all_subboard_status(hid)     #subboards; #
-        subboards = self.can_interface.data_storage.get_all_subboard_status(hid)     #subboards; #
-        
-        for subboard in subboards:
-            subboard['id'] = f'分区控制器{subboard["subboardId"]}'  
-            subboard['signal'] = f'{subboard["signalStrength"]}'      
-            
-        host['subboards'] = subboards
-        #print(666,host['subboards'])
-        host['currentHostFaults'] = currentHostFaults
-        host['outputsStatus'] =  xhost['outputs']#[1,0,1,1,1,0,1,1]#
-        # Data[7] 是自动/手动，不是输出锁
-        host['isAutoMode'] = bool(xhost.get('is_auto_mode', True))
-        host['inputsStatus'] = xhost['inputs']#[1,1,1,0,1,1,1,1]#
-        
-        #print(444,xhost['outputs'])
-        
-        return host
+        problems = self.merge_host_faults(realtime, active)
+        self._add_board_summary(board, problems)
+        info = {
+            "hostId": hid,
+            "hostname": board["hostname"],
+            "status": board["status"],
+            "isOnline": board["is_online"],
+            "hasBoardStatus": board["has_board_status"],
+            "lastUpdateTime": board["last_update_time"],
+            "lastFrameTime": board["last_frame_time"],
+            "onlineSensors": board["sensorCount"],
+            "onlineSubboards": board["subboardCount"],
+            "faultCount": board["faultCount"],
+            "alertCount": board["alertCount"],
+            "problemCount": sum(p["level"] != "info" for p in problems),
+            "alertLevel": board["alertLevel"],
+            **board["control"],
+        }
+        return {
+            "selectedHostInfo": info,
+            "detectors": detectors,
+            "subboards": subboards,
+            "currentHostFaults": problems,
+            "outputsStatus": board["outputs"],
+            "inputsStatus": board["inputs"],
+            "isAutoMode": board["is_auto_mode"],
+            "fireStatus": _fire_status(board),
+            "fireExtinguishers": [],  # 保留旧字段，固件不提供分路控制
+        }
 
     def get_mainboard_status(self):
         """获取所有主板状态"""
@@ -849,31 +696,21 @@ class Can_Api():
         """获取所有探测器状态"""
         return self.can_interface.get_all_detector_status(main_board_id)
 
-    def send_host_control(self, hostid, command, param1=0, param2=0):
-        """前端主机控制面板：按 STM32 网页 CAN 协议下发命令。"""
+    def send_host_control(self, hostid, command, param1=0, param2=0, revision=None):
+        """发送结果只反映提交到 CAN 的状态，不提前更改模式、输出或操作历史。"""
         try:
-            hostid = int(hostid)
-            result = self.can_interface.send_web_control(
-                main_board_id=hostid,
-                command=command,
-                param1=param1,
-                param2=param2,
-            )
+            if isinstance(hostid, str) and hostid.isdecimal():
+                hostid = int(hostid)
+            command = str(command).lower()
+            if command not in _CONTROL_CODES or param1 != 0 or param2 != 0:
+                return {"status": "error", "message": "不支持此控制命令或单路控制"}
+            result = self.can_interface.send_web_control(hostid, command, param1, param2, revision)
             if result.get("status") != "OK":
-                return {
-                    "status": "error",
-                    "message": result.get("message", "发送 CAN 控制命令失败"),
-                }
-            # 自动/手动内存更新 + 历史补写（内部加锁；与 MCU 0x10 重复时由 History_data 短时去重）
-            cmd = str(command).lower()
-            if cmd in ("auto", "manual", "fire_on", "fire_off"):
-                self.data_storage.apply_web_control_history(hostid, cmd, param1)
-
-            return {"status": "success"}
-        except Exception as e:
-            logging.error(f"主机控制失败: {e}")
-            return {"status": "error", "message": str(e)}
-
+                return {"status": "error", "message": result.get("message") or "发送 CAN 控制命令失败"}
+            return {"status": "success", "message": "命令已发送，请等待主板回读确认"}
+        except Exception as exc:
+            logger.error("主机控制失败: %s", exc)
+            return {"status": "error", "message": str(exc)}
 
     def get_latest_frame(self):
         """
@@ -925,8 +762,7 @@ class Can_Api():
         # Vue 还是叫 search_serial_ports，其实内部去查 PCAN
         return self.search_pcan_devices()
     def connect_serial_port(self, port_name=None):
-        # CAN 不需要前端选端口，忽略参数即可
-        return self.connect_can()
+        return self.connect_can(port_name)
 
     def disconnect_serial_port(self):
         return self.disconnect_can()
@@ -957,6 +793,3 @@ if __name__ == "__main__":
 
     # 打包 exe 长期运行：使用 Edge 内核、关闭调试端口
     webview.start(debug=not IS_FROZEN, gui='edgechromium')
-    
-    
-    

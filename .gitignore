@@ -17,3 +17,5 @@ __pycache__/
 
 # data数据
 data/
+/history.json
+/history.json.tmp
