@@ -1,0 +1,22 @@
+# Keil 生成物与用户设置
+/tempOut/
+/bin/*
+!/bin/.gitkeep
+/DebugConfig/
+*.uvguix.*
+*.uvoptx
+*.uvprojx.bak
+*.axf
+*.bin
+*.hex
+*.o
+*.map
+*.crf
+*.bak
+JLink*
+*.log
+*.si4project/
+.vscode/
+.env
+.env.*
+*.zip
