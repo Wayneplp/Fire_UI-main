@@ -15,6 +15,9 @@ uint16_t access_out_select(u8 state,u8 can_data,u8 input_data);
 
 void relay_control(uint16_t relay_state);
 void readkey(void);
+uint8_t emergency_start_keys(uint8_t *released);
+void request_ziban_emergency(unsigned key);
+void clear_ziban_emergency(unsigned id);
 
 //BOOLEAN checkKey(void);
 extern uint16_t relay_state;
@@ -101,6 +104,7 @@ void clr_trig(uint32_t ID);
 //更新输出开启状况
 void OUT_judge(void);
 //输出执行
+uint8_t ziban_output_allowed(unsigned id, unsigned channel);
 void OUT_execute(void);
 
 // Add with other function declarations

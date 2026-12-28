@@ -656,10 +656,9 @@ BOOLEAN ziban_OUT_task(){					//发送继电器控制信息
 	while(1){
 		while(i<ziban_ID_num){
 			i+=1;
-			if(ID_Onlinelist_ziban[i]){
-				ziban_OUT(i, can_ziban_data[i].relay);
-				
-			}
+            if (i <= all_default_config.ziban_default_num && ID_Onlinelist_ziban[i]) {
+                ziban_OUT(i, can_ziban_data[i].relay);
+            }
 				swgDelayXms(9);
 		}
 		i=0;
@@ -787,94 +786,29 @@ BOOLEAN query_extern_sensor(){
 
 }
 
-// 按键1、3需检测按下5s后立刻响应，松开开始重置
+// 两个实体启动键分别计时。使用与调度器相同的毫秒计数，避免校时改变长按时长。
 void process_key1_key3_longpress(void)
 {
-    // 状态定义
-    typedef enum {
-        KEY_IDLE = 0,//未按下
-        KEY_PRESSED,//按下
-        KEY_RESPONDED//按下5s后响应
-    } key_longpress_state_t;
+    static uint16_t since[2];
+    static uint8_t held, responded;
+    uint8_t released;
+    uint8_t keys = emergency_start_keys(&released);
+    held &= keys & ~released;
+    responded &= held;
 
-    static key_longpress_state_t key1_state = KEY_IDLE;
-    static uint32_t key1_press_time = 0;
-
-    static key_longpress_state_t key3_state = KEY_IDLE;
-    static uint32_t key3_press_time = 0;
-
-    // 你需要在这里判断key1是否按下
-    // b14和c8分别是按键1和按键3，该位为0表示按下
-    int key1_is_down = ((GPIOB->IDR & GPIO_Pin_14) == 0); // 按键1按下为0
-    int key3_is_down = ((GPIOC->IDR & GPIO_Pin_8) == 0);  // 按键3按下为0
-
-    // key1状态机
-    switch(key1_state) {
-        case KEY_IDLE:
-            if(key1_is_down) {
-                key1_state = KEY_PRESSED;
-                key1_press_time = swgGetSysTime();
-            }
-            break;
-        case KEY_PRESSED:
-            if(!key1_is_down) {
-                // 松开，重置
-                key1_state = KEY_IDLE;
-                key1_press_time = 0;
-                // // 可在此处做松开重置相关操作
-                // swgPrt("紧急启动按钮松开，重置\n");
-            } else if(swgGetSysTime() - key1_press_time >= 3) { // 3s
-                // 5s后立刻响应
-                set_emergency_start_signal(); // 设置紧急启动信号量
-                uint8_t data[2] = {2,2};
-                store_history_record(control_type,0,data);
-                key1_state = KEY_RESPONDED;
-            }
-            break;
-        case KEY_RESPONDED:
-            if(!key1_is_down) {
-                // 松开，重置
-                key1_state = KEY_IDLE;
-                key1_press_time = 0;
-                // // 可在此处做松开重置相关操作
-                // swgPrt("紧急启动按钮松开，重置\n");
-            }
-            break;
-    }
-
-    // key3状态机
-    switch(key3_state) {
-        case KEY_IDLE:
-            if(key3_is_down) {
-                key3_state = KEY_PRESSED;
-                key3_press_time = swgGetSysTime();
-            }
-            break;
-        case KEY_PRESSED:
-            if(!key3_is_down) {
-                // 松开，重置
-                key3_state = KEY_IDLE;
-                key3_press_time = 0;
-                // // 可在此处做松开重置相关操作
-                // swgPrt("主机上紧急启动按钮松开，重置\n");
-            } else if(swgGetSysTime() - key3_press_time >= 3) { // 5s  【20260409新增】不再延时
-                // 5s后立刻响应
-                set_emergency_start_signal(); // 设置紧急启动信号量
-                // swgPrt("主机上紧急启动按钮长按5s响应\n");
-                uint8_t data[2] = {2,4};
-                store_history_record(control_type,0,data);
-                key3_state = KEY_RESPONDED;
-            }
-            break;
-        case KEY_RESPONDED:
-            if(!key3_is_down) {
-                // 松开，重置
-                key3_state = KEY_IDLE;
-                key3_press_time = 0;
-                // // 可在此处做松开重置相关操作
-                // swgPrt("主机上紧急启动按钮松开，重置\n");
-            }
-            break;
+    for (unsigned i = 0; i < 2; ++i) {
+        uint8_t bit = i == 0 ? BIT0 : BIT2;
+        if (!(keys & bit) || (responded & bit)) continue;
+        if (!(held & bit)) {
+            held |= bit;
+            since[i] = swg1ms;
+        } else if (swgNow1ms(since[i]) >= 3000) {
+            uint8_t data[2] = {2, i == 0 ? 2 : 4};
+            request_ziban_emergency(i == 0 ? 1 : 3);
+            set_emergency_start_signal();
+            store_history_record(control_type, 0, data);
+            responded |= bit;
+        }
     }
 }
 

@@ -21,6 +21,7 @@ iap_interface_union_typedef iap_interface_union;//共用体
 /*复位芯片(根据实际替代内部程序)*/
 void iap_interface_reset_mcu(void)
 {
+    set_reset_system_signal();  // 排空 CAN 队列前先禁止分区开命令
 	relay_control(0xFFFF);//重启前关闭所有的24V输出
 	
 	set_manual_mode_signal();//手动模式
@@ -30,7 +31,7 @@ void iap_interface_reset_mcu(void)
 	while(can1_dequeue()){
 		swgDelay1ms(3);
 	}
-	for(int i=0;i<ziban_ID_num;i++){
+	for(int i=1;i<=ziban_ID_num;i++){
 			if(ID_Onlinelist_ziban[i]){
 				can_ziban_data[i].relay[0]=0;
 				can_ziban_data[i].relay[1]=0;

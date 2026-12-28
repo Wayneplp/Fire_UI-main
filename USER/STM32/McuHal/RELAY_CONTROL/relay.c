@@ -57,10 +57,45 @@ static uint32_t map_key_input(void) {
     return input_status;
 }
 
+// 急停按下独立消抖，不能等到其他按键全部释放才处理。
+#define STOP_KEYS (BIT1 | BIT3)
+#define START_KEYS (BIT0 | BIT2)
+static uint8_t inhibit_start;
+static uint8_t released_start_keys;
+
+// 长按任务每 200 ms 执行，保留中间 1 ms 采样发现的松开或急停。
+uint8_t emergency_start_keys(uint8_t *released)
+{
+    uint32_t keys = map_key_input();
+    *released = released_start_keys;
+    released_start_keys = 0;
+    if (get_reset_system_signal() || (keys & STOP_KEYS)) inhibit_start = 1;
+    if (inhibit_start) return 0;
+    return keys & START_KEYS;
+}
+
 // 按键检测函数
 void check_key_state(void) {
     uint32_t current_value = map_key_input();
-    // swgPrt("current_value=%d\n",current_value);
+    static uint8_t stop_ticks[2];
+    uint32_t stop_events = 0;
+    static uint8_t release_ticks;
+    released_start_keys |= START_KEYS & ~current_value;
+    if (current_value & STOP_KEYS) inhibit_start = 1;
+    if (inhibit_start) {
+        released_start_keys = START_KEYS;
+        if (current_value & (START_KEYS | STOP_KEYS)) release_ticks = 0;
+        else if (++release_ticks >= KEY_DEBOUNCE_TIME) {
+            inhibit_start = 0;
+            release_ticks = 0;
+        }
+    }
+    for (unsigned i = 0; i < 2; ++i) {
+        uint32_t bit = i == 0 ? BIT1 : BIT3;
+        if (!(current_value & bit)) stop_ticks[i] = 0;
+        else if (stop_ticks[i] < KEY_DEBOUNCE_TIME && ++stop_ticks[i] == KEY_DEBOUNCE_TIME)
+            stop_events |= bit;
+    }
     switch(key_state) {
         case KEY_STATE_IDLE:
             if(current_value != 0) {  // 有按键按下
@@ -91,7 +126,7 @@ void check_key_state(void) {
         case KEY_STATE_RELEASE:
             if(++key_count >= KEY_DEBOUNCE_TIME) {
                 if(current_value == 0) {  // 确认按键释放
-                    key_signal = key_value;  // 设置信号量
+                    key_signal = key_value & ~STOP_KEYS;  // 急停已在按下时处理
 					swgPrt("key_signal=%d\n",key_signal);
                 }
                 key_state = KEY_STATE_IDLE;
@@ -99,6 +134,7 @@ void check_key_state(void) {
             }
             break;
     }
+    key_signal |= stop_events;
 }
 
 /*8个输入 
@@ -448,9 +484,11 @@ void Init_out_trig(void) {
 	// 2、3级触发条件32~max_trig-1
 	for(uint32_t i = main_IN_base; i < max_trig; i++) {
 		trig_maps[i].cnt1 = 0;
+        trig_maps[i].cnt2 = 0;
+        trig_maps[i].cnt3 = 0;
 		trig_maps[i].IS_trig = 0;
 		for(int j = 0; j < l_max_num; j++) {
-			if(IO_relation[j][i]!=0&&IO_relation[j][i]!=255) {
+			if(IO_relation[j][i]!=0&&IO_relation[j][i]<max_out) {
 				trig_maps[i].l2_relay[j] = IO_relation[j][i];
 				trig_maps[i].cnt2++;
 			} else {
@@ -458,7 +496,7 @@ void Init_out_trig(void) {
 			}
 		}
 		for(int j = l3_base; j < 2*l_max_num; j++) {
-			if(IO_relation[j][i]!=0&&IO_relation[j][i]!=255) {
+			if(IO_relation[j][i]!=0&&IO_relation[j][i]<max_out) {
 				trig_maps[i].l3_relay[j-l3_base] = IO_relation[j][i];
 				trig_maps[i].cnt3++;
 				}
@@ -640,30 +678,76 @@ void clr_trig(uint32_t ID){
 		ID-=300;}
 	store_history_record(type,ID,data);
 }
-//更新输出开启状况
-void OUT_judge(){
-	for(uint8_t i=1;i<max_out;i++){
-		// 输出被固定了，所以这里不再处理
-		if(i >= 1 && i <= 8) {
-			continue;
-		}
-		if(!auto_mode_signal){//手动模式
-			//swgPrt("手动模式%d\n",i);
-			out_configs[i].Is_opened=out_configs[i].web;
-			}
-		else{//自动
-			if(out_configs[i].l2_cnt){//只要有就触发
-				out_configs[i].Is_opened=1;
-				}
-			else if((out_configs[i].threshold)&&(out_configs[i].l3_cnt>(out_configs[i].threshold-1))){
-				//三级触发，首先判断是否有设置这个三级触发，如果为0表示没有设置3级触发也就不会进行检测超过阈值触发
-				out_configs[i].Is_opened=1;
-				}
-			else{
-				out_configs[i].Is_opened=0;//自动情况下触发条件不具备直接关
-				}
-			}
-		}
+// 紧急启动单独保留按钮来源，不向普通报警的锁存计数写入触发。
+#define EMERGENCY_L2 1u
+#define EMERGENCY_L3_KEY1 2u
+#define EMERGENCY_L3_KEY3 4u
+static uint8_t emergency_routes[max_out];
+
+static uint8_t zone_online(unsigned id)
+{
+    return id && id <= ziban_ID_num && id <= all_default_config.ziban_default_num &&
+           ID_Onlinelist_ziban[id] && can_ziban_data[id].alive;
+}
+
+void clear_ziban_emergency(unsigned id)
+{
+    if (id && id <= ziban_ID_num) {
+        unsigned base = ziban_OUT_base + 2 * id;
+        emergency_routes[base] = emergency_routes[base + 1] = 0;
+    }
+}
+
+static void add_emergency_route(unsigned output, uint8_t flag)
+{
+    // 不允许未配置的地址在后面上线时补启动。
+    if (output >= ziban_OUT_base + 2 && output < max_out &&
+        zone_online((output - ziban_OUT_base) / 2))
+        emergency_routes[output] |= flag;
+}
+
+void request_ziban_emergency(unsigned key)
+{
+    if (key != 1 && key != 3) return;
+    if (!get_emergency_start_signal()) memset(emergency_routes, 0, sizeof(emergency_routes));
+    // 配置工具中主板输入 1 对应 32，输入 3 对应 34，不能合并两键的绑定。
+    const IN_Mapping *map = &trig_maps[main_IN_base + key - 1];
+    for (unsigned i = 0; i < map->cnt2; ++i)
+        add_emergency_route(map->l2_relay[i], EMERGENCY_L2);
+    for (unsigned i = 0; i < map->cnt3; ++i)
+        add_emergency_route(map->l3_relay[i], key == 1 ? EMERGENCY_L3_KEY1 : EMERGENCY_L3_KEY3);
+}
+
+// 判断、执行和 CAN 出队共用同一条件。普通报警仍按原模式处理。
+static uint8_t output_requested(unsigned output)
+{
+    const OUT_Config *out = &out_configs[output];
+    uint8_t route = emergency_routes[output];
+    if (route && get_emergency_start_signal() && get_fire_extinguisher_start() &&
+        !get_emergency_stop_signal() && !get_reset_system_signal()) {
+        if (route & EMERGENCY_L2) return 1;
+        // 同一按钮只计一次。手动模式不借用以前自动模式的报警计数。
+        unsigned votes = !!(route & EMERGENCY_L3_KEY1) + !!(route & EMERGENCY_L3_KEY3);
+        if (auto_mode_signal) votes += out->l3_cnt;
+        if (out->threshold && votes >= out->threshold) return 1;
+    }
+    if (!auto_mode_signal) return out->web == 1;
+    return out->l2_cnt != 0 || (out->threshold != 0 && out->l3_cnt >= out->threshold);
+}
+
+void OUT_judge(void)
+{
+    // 主板 1..8 仍由 update_relay_state 控制。
+    for (unsigned i = 9; i < max_out; ++i) {
+        out_configs[i].Is_opened = output_requested(i);
+    }
+}
+
+uint8_t ziban_output_allowed(unsigned id, unsigned channel)
+{
+    if (channel >= 2 || !zone_online(id) || get_reset_system_signal() ||
+        get_emergency_stop_signal() || (map_key_input() & STOP_KEYS)) return 0;
+    return output_requested(ziban_OUT_base + 2 * id + channel);
 }
 
 void OUT_execute(){
@@ -696,34 +780,20 @@ void OUT_execute(){
 		}//控制1-8号继电器正常工作，且按照输出中1表示开启
 	#endif
 	//子板继电器通过can去发送开关
-	for(int i=0;i<ziban_ID_num;i++){
-		if(can_ziban_data[i].relay[0]!=out_configs[ziban_OUT_base+2*i].Is_opened){
-			can_ziban_data[i].relay[0]=out_configs[ziban_OUT_base+2*i].Is_opened;
-			if(out_configs[ziban_OUT_base+2*i].Is_opened){
-				swgPrt("open: %d\n",ziban_OUT_base+2*i);				
-				uint8_t data[2] = {4, 11}; // 4代表分区控制器，11代表1号输出
-				store_history_record(control_type, i, data);
-				}
-			else{
-				swgPrt("close: %d\n",ziban_OUT_base+2*i);
-				uint8_t data[2] = {4, 10}; // 4代表分区控制器，10代表1号关闭
-				store_history_record(control_type, i, data);
-				}
-			}
-		if(can_ziban_data[i].relay[1]!=out_configs[ziban_OUT_base+2*i+1].Is_opened){
-			can_ziban_data[i].relay[1]=out_configs[ziban_OUT_base+2*i+1].Is_opened;
-			if(out_configs[ziban_OUT_base+2*i+1].Is_opened){
-				swgPrt("open: %d\n",ziban_OUT_base+2*i+1);
-				uint8_t data[2] = {4, 21}; // 4代表分区控制器，21代表2号输出
-				store_history_record(control_type, i, data);
-				}
-			else{
-				swgPrt("close: %d\n",ziban_OUT_base+2*i+1);
-				uint8_t data[2] = {4, 20}; // 4代表分区控制器，20代表2号关闭
-				store_history_record(control_type, i, data);
-				}
-			}
-		}
+    // 保留原表的输出编号。只在已配置且在线的分区上记录命令状态变化。
+    for (unsigned i = 1; i <= ziban_ID_num && i <= all_default_config.ziban_default_num; ++i) {
+        if (!ID_Onlinelist_ziban[i] || !can_ziban_data[i].alive) continue;
+        for (unsigned j = 0; j < 2; ++j) {
+            uint8_t output = ziban_OUT_base + 2 * i + j;
+            uint8_t state = out_configs[output].Is_opened;
+            if (!ziban_output_allowed(i, j)) state = 0;
+            if (can_ziban_data[i].relay[j] != state) {
+                uint8_t data[2] = {4, (j + 1) * 10 + state};
+                can_ziban_data[i].relay[j] = state;
+                store_history_record(control_type, i, data);
+            }
+        }
+    }
 }
 //=====================================================================================================
 

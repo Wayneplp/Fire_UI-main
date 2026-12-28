@@ -652,17 +652,17 @@ void ProcessCAN1_FIFO0(CanRxMsg* RxMessage) {
 		//swgPrt("sensor_state=%x\n",all_sensor_params[ID].sensor_enable_state);
 		//swgPrt("ID%d\n",ID);
 		}
-	else if(RxMessage->ExtId>>24==0x1E){
-    //分区及控制器报文
-		ID=0xFF&(RxMessage->ExtId)>>16;
-    if(ID<all_default_config.ziban_default_num+1){
-        can_ziban_data[ID].alive=20;	//刷新在线状态
-      }
-    // swgPrt("ID=%d\n",ID);
-		for(int i=0;i<3;i++){
-			can_ziban_data[ID].input[i]=RxMessage->Data[i];
-		}
-	}
+	else if ((RxMessage->ExtId & 0xFF00FFFFu) == 0x1E0000F5u) {
+        // 只有已配置分区的有效上报可以刷新紧急启动所用的在线状态。
+        if (RxMessage->IDE != CAN_Id_Extended || RxMessage->RTR != CAN_RTR_DATA ||
+            (RxMessage->DLC != 3 && RxMessage->DLC != 5)) return;
+        ID = (uint8_t)(RxMessage->ExtId >> 16);
+        if (!ID || ID > ziban_ID_num || ID > all_default_config.ziban_default_num ||
+            get_reset_system_signal()) return;
+        for (unsigned i = 0; i < 3; ++i) if (RxMessage->Data[i] > 1) return;
+        memcpy(can_ziban_data[ID].input, RxMessage->Data, 3);
+        can_ziban_data[ID].alive = 20;
+    }
 }
 
 void CAN1_RX0_IRQHandler(void)

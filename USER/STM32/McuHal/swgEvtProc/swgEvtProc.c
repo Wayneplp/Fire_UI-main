@@ -482,7 +482,7 @@ void warning_message_task(){
 	uint8_t warning_highest=0;
 	uint8_t data[2];
 	static uint8_t sensor_offline_log[Extern_ID_num]={0};		//记录已经加入历史记录的离线探测器
-	static uint8_t ziban_offline_log[ziban_ID_num] = {0}; // 记录已加入历史记录的离线子板
+	static uint8_t ziban_offline_log[ziban_ID_num + 1] = {0}; // 记录已加入历史记录的离线子板
 	for(int i=1;i<all_default_config.detector_default_num+1;i++){
 		if(ID_Onlinelist[i]==0){//探测器未在线,给3s时间确认
 			//swgPrt("探测器%d未在线,log=%d\n",i,sensor_offline_log[i]);
@@ -582,8 +582,14 @@ void warning_message_task(){
 		}
 	}
 	//子板3个输入作为触发条件
-	for(int i=1;i<all_default_config.ziban_default_num+1;i++){
+	for(int i=1;i<=ziban_ID_num;i++){
+        if (i > all_default_config.ziban_default_num) {
+            can_ziban_data[i].alive = 0;
+            clear_ziban_emergency(i);
+            continue;
+        }
 		if(ID_Onlinelist_ziban[i]==0){ // 子板未在线
+            clear_ziban_emergency(i);
 			// swgPrt("ziban:%d\n",ziban_offline_log[i]);
 			
 			if(ziban_offline_log[i]==10){
@@ -603,7 +609,7 @@ void warning_message_task(){
 		} else {
 			ziban_offline_log[i]=0;
 			if(can_ziban_data[i].alive){
-				can_ziban_data[i].alive--;
+				if (--can_ziban_data[i].alive == 0) clear_ziban_emergency(i);
 				ziban_alive_num++;
 				}
 			else{
