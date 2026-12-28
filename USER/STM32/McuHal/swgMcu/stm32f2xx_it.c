@@ -684,8 +684,40 @@ void CAN1_RX0_IRQHandler(void)
     }
 }
 
+// CAN2 同时能收到其它主机的上报。按当前主机号和完整下行格式判定，禁止广播。
+static uint8_t can2_control_for_this_board(const CanRxMsg *frame)
+{
+    if (!frame || frame->IDE != CAN_ID_EXT || frame->RTR != CAN_RTR_DATA || frame->DLC != 8u) {
+        return 0;
+    }
+
+    // 主机号可在运行中修改，与本机上报使用同一个地址来源。
+    uint32_t board = GetBoardId();
+    if (board > MAX_BOARD_ID) return 0;
+    uint32_t address = board << 16;
+    uint8_t reserved;
+
+    if (frame->ExtId == (0x0200F500u | address)) {
+        // 主机控制的末字节必须为 0。非零为分区上报，不能作为命令。
+        if (frame->Data[0] > 3u && frame->Data[0] != 6u) return 0;
+        reserved = 1;
+    } else if (frame->ExtId == (0x000000F5u | address) ||
+               frame->ExtId == (0x010000F5u | address)) {
+        // 旧版锁定和触发使用 00 F5，避免将 F5 00 的主板状态当成触发。
+        if (frame->Data[0] >= web_IN_base + web_IN_num || frame->Data[1] > 1u) return 0;
+        reserved = 2;
+    } else {
+        return 0;
+    }
+
+    for (uint8_t i = reserved; i < 8u; ++i) {
+        if (frame->Data[i] != 0u) return 0;
+    }
+    return 1;
+}
+
 void ProcessCAN2_FIFO0(CanRxMsg* RxMessage) {
-    // 获取ID的第一个字节
+    if (!can2_control_for_this_board(RxMessage)) return;
     uint8_t msg_type = (RxMessage->ExtId >> 24) & 0xFF;
 		swgPrt("msg_type=%x\n",msg_type);
 		swgPrt("RxMessage->Data[0]=%x\n",RxMessage->Data[0]);
@@ -747,6 +779,7 @@ void ProcessCAN2_FIFO0(CanRxMsg* RxMessage) {
             // 未知类型的消息
             break;
     }
+    swgPrt("receive_can2\n");
 }
 
 void CAN2_RX0_IRQHandler(void)
@@ -757,12 +790,7 @@ void CAN2_RX0_IRQHandler(void)
         // 读取 FIFO0 中的消息
         CAN_Receive(CAN2, CAN_FIFO0, &RxMessage);
 
-        // 检查是否是扩展帧（IDE 位为 1 表示扩展帧）
-        if (RxMessage.IDE == CAN_ID_EXT) {
-            // 处理接收到的扩展帧
-            ProcessCAN2_FIFO0(&RxMessage);
-					swgPrt("receive_can2\n");
-        }
+        ProcessCAN2_FIFO0(&RxMessage);
 
         // 清除中断挂起位
         CAN_ClearITPendingBit(CAN2, CAN_IT_FMP0);
