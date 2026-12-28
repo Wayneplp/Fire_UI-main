@@ -19,7 +19,7 @@
 
 ### 如何避免混入其他修复
 
-- **下位机一个问题一个分支。** 例如，继续完善急停就向 `fix/stm32f205-remote-stop` 追加提交。改普通灭火延时则从 `7783714` 另开分支，避免把急停修复一并带入。
+- **下位机一个问题一个分支。** 例如，继续完善急停就向 `fix/stm32f205-remote-stop` 追加提交。继续修普通灭火延时就用 `fix/stm32f205-fire-delay`。新增其他单项修复时从 `7783714` 另开分支。
 - **检查基线到分支末端的全部差异。** 即使最后一个提交只改了急停，前面也可能已包含打印、消音等改动。发现混入其他修复时，先从正确基线重新整理。需要联合验证时另建集成分支，列明纳入的提交，保留各单项分支。
 - **保留原始版本。** 日常开发不改 `main`、`Fire_UI_v1` 和 `firmware-stm32f205`。保持上位机、配置工具、下位机各自独立。GitHub 出现 `Compare & pull request` 提示时，无需为了消除提示而合并分支。
 
@@ -48,10 +48,11 @@
 
 ## 下位机单项修复
 
-这五个分支都以 `7783714` 为共同起点，分别验证不同问题。**目前没有合并全部修复的固件分支。** 例如，测试急停版时，不能同时用它验收打印修复。
+这六个分支都以 `7783714` 为共同起点，分别验证不同问题。**目前没有合并全部修复的固件分支。** 例如，测试急停版时，不能同时用它验收打印修复。
 
 | 分支 | 核对提交 | 用途 |
 | --- | --- | --- |
+| [`fix/stm32f205-fire-delay`](https://github.com/Wayneplp/Fire_UI-main/tree/fix/stm32f205-fire-delay) | [`eddc9b9`](https://github.com/Wayneplp/Fire_UI-main/commit/eddc9b970197ea759f29ba8423f8ff8c5d3d8ff8) | **普通灭火延时**适用于主板 4、5 路。按已确认的 0～90 秒计时，撤销后重新启动会从头计时。紧急启动不额外等待。 |
 | [`fix/stm32f205-zone-linkage`](https://github.com/Wayneplp/Fire_UI-main/tree/fix/stm32f205-zone-linkage) | [`a35d0f6`](https://github.com/Wayneplp/Fire_UI-main/commit/a35d0f6420130775e2ebb7f2925586e814bb6636) | **分区报警输入**触发后的日志与联动。手动模式只报警，自动模式按原表联动，两种模式都记录报警。也修复了屏幕普通保存 `0x68` 误置复位标志的问题。 |
 | [`fix/stm32f205-emergency`](https://github.com/Wayneplp/Fire_UI-main/tree/fix/stm32f205-emergency) | [`29a6421`](https://github.com/Wayneplp/Fire_UI-main/commit/29a6421c439db3db6ebcb3752ea55a90d4ea5d5e) | **实体紧急启动**与分区输出。独立启动键和主机启动键分别按已有绑定控制分区，两种模式均适用。现场绑定情况需另行读表核对。 |
 | [`fix/stm32f205-remote-stop`](https://github.com/Wayneplp/Fire_UI-main/tree/fix/stm32f205-remote-stop) | [`a5beac1`](https://github.com/Wayneplp/Fire_UI-main/commit/a5beac1ae04b7bfde4a6c613717b9a88feb15c75) | **上位机远程启动后按实体急停**。两个急停键均可撤销远程请求并关闭主板 4、5 路。按住急停时手报不能解锁，松开后重新按手报可按原规则解除。 |
@@ -60,6 +61,7 @@
 
 ### 联调时如何核对版本
 
+- **普通灭火延时**使用 `eddc9b9`。延时设置使用独立的保存路径，其他设置沿用原版逻辑。分区板输出不使用这项计时，主板输出已吸合后的远程急停另用 `a5beac1` 验收。
 - **远程急停**使用独立版 `a5beac1`。旧记录中的 `15c0d66` 是拆分前的累计版本，包含其他功能改动。
 - **打印**使用 `b04904f` 可同时验证乱码和复位续打。较早的 `5a4ac34` 只包含打印乱码等首轮修复。
 - 以上固件已有离线验证记录。现场验收按 [TODO.md](./TODO.md) 记录实际固件提交号、硬件接线与测量结果。软件上报的输出状态不能证明灭火装置的实际动作。
