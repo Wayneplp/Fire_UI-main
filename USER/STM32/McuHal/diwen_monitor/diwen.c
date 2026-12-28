@@ -463,10 +463,10 @@ void send_to_diwen_1s(void){
         send_to_screen(0x6245,ziban_num_array_2);
     }
     if(global_dir==0x9250){//灭火器延时设置
-        uint8_t fire_delay_num_array[3] = {0};  // 用于存储三位数解析结果的数组
+        uint8_t fire_delay_num_array[4] = {0};  // 3 个显示字符和结束符
         sprintf((char*)fire_delay_num_array, "%3d", all_default_config.fire_delay_default_num);
         send_to_screen(0x6340,fire_delay_num_array);
-        uint8_t fire_delay_num_array_2[3] = {0};  // 用于存储三位数解析结果的数组
+        uint8_t fire_delay_num_array_2[4] = {0};
         sprintf((char*)fire_delay_num_array_2, "%3d", all_default_config.fire_delay_temp);
         send_to_screen(0x6345,fire_delay_num_array_2);
     }
@@ -765,6 +765,9 @@ void screen_touch_task(void)
                 screen_reset_task();
                 swgDelay1s(2);
                 iap_interface_reset_mcu();
+            break;
+        case SCREEN_SAVE_FIRE_DELAY:
+            save_config();
             break;
         case 0x68:  // 保存配置
             swgPrt("save config\n");
@@ -1134,7 +1137,7 @@ void screen_task(uint32_t dir,uint8_t key){
                 case 2: if(all_default_config.fire_delay_temp>0) all_default_config.fire_delay_temp--;break;//灭火器延时减少
                 case 3: global_dir=0x9200; local_dir=0x9200; change_screen_page(2); 
                         all_default_config.fire_delay_default_num = all_default_config.fire_delay_temp;
-                        screen_operation_flag = 0x68;  // 保存配置
+                        screen_operation_flag = SCREEN_SAVE_FIRE_DELAY;
                         break;
                 default: break;
             }

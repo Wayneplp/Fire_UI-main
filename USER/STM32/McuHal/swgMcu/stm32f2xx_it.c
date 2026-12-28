@@ -417,14 +417,12 @@ void UART4_IRQHandler(void)
                             }
                             else if(RxBuffer[5]==0x35){   //Ãð»ðÆ÷ÑÓÊ±È·ÈÏ  
                               all_default_config.fire_delay_default_num = all_default_config.fire_delay_temp;
+                              screen_operation_flag = SCREEN_SAVE_FIRE_DELAY;
                             }
                             else {
                               swgPrt("Ãð»ðÆ÷ÑÓÊ±ÉèÖÃerror\n");
                               return;
                             }        
-                            if(RxBuffer[5]==0x35){
-                              screen_operation_flag = 0x68;                  
-                            }
 													}
                         else if((RxBuffer[4]&0xFF)==0x64){
                           for(int i=0;i<RxLength+3;i++){
@@ -725,7 +723,7 @@ void ProcessCAN2_FIFO0(CanRxMsg* RxMessage) {
             break;
 						
 					case 3://Ãð»ðÆ÷¹Ø±Õ
-						web_signal_fire=0;
+						cancel_remote_fire_request();
             break;
 					case 6://¸´Î»
 						swgPrt("web_reset\n");

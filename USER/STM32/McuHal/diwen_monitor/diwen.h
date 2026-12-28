@@ -49,6 +49,7 @@
 #define PAGE_DOWN_FLAG2   0x21  // 第2界面下翻
 #define PAGE_DOWN_FLAG3   0x31  // 第3界面下翻
 #define PAGE_DOWN_FLAG4   0x41  // 第4界面下翻
+#define SCREEN_SAVE_FIRE_DELAY 0x07  // 内部操作标志，仅保存延时，不请求复位
 
 // 屏幕缓存数组
 extern uint8_t screen_buffer[SCREEN_BUFFER_SIZE];

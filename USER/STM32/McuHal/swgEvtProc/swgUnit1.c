@@ -668,48 +668,23 @@ BOOLEAN ziban_OUT_task(){					//发送继电器控制信息
 	return 1;
 }
 
-BOOLEAN fire_extinguisher_delay_start(){
-	static uint32_t fire_delay_timer = 0;  // 火灾延时计时器（秒）
-	// swgPrt("fire-delay_timer= %d\n",fire_delay_timer);
-	swgBeginTask;
-		// 延时计时处理
-		while(1){
-			if(get_fire_delay_started()){
-				// 先检查延时时间是否为0
-				if(all_default_config.fire_delay_default_num == 0 ||get_emergency_start_signal()){
-					// 延时时间为0，立即激活继电器4和5
-					set_fire_extinguisher_start();
-					clear_fire_delay_started(); // 清除标志位
-					swgPrt("火灾延时时间为0，立即激活继电器4和5\n");
-				} 
-				else {
-					// 延时时间不为0，进行延时处理
-					swgDelayXms(1000);  // 延时1秒
-					// 在延时过程中检查标志位是否被关闭
-					if(!get_fire_delay_started()){
-						swgPrt("延时期间标志位被关闭，停止计时\n");
-						fire_delay_timer = 0; // 重置计时器
-					} else {
-						// 只有在标志位仍然开启的情况下才增加计时器
-						fire_delay_timer++; // 增加1秒计数
-						swgPrt("延时计时: %d/%d秒\n", fire_delay_timer, all_default_config.fire_delay_default_num);
-						// 延时时间到，激活继电器4和5
-						// swgPrt("default_delay:%d\n",all_default_config.fire_delay_default_num);
-//						if(fire_delay_timer >= all_default_config.fire_delay_default_num-1){//-1因为启动有个1s延时
-						if(fire_delay_timer > 0){//【20260409新增】立刻启动
-							set_fire_extinguisher_start();
-							clear_fire_delay_started(); // 使用signal.c中定义的函数清除标志位
-							swgPrt("火灾延时结束，激活继电器4和5\n");
-							fire_delay_timer=0;
-						}
-					}
-				}
-			}
-			else{
-				swgDelayXms(9);
-			}
-		}
-	swgEndTask;
+BOOLEAN fire_extinguisher_delay_start(void)
+{
+    // 并行任务每 10 ms 轮询。返回 false 保持调度，不阻塞急停或紧急启动。
+    if (fStopAll) {
+        clear_fire_delay_started();
+        return true;
+    }
+    if (!get_fire_delay_started()) return false;
+    if (get_emergency_stop_signal()) {
+        clear_fire_delay_started();
+        return false;
+    }
+    if (get_emergency_start_signal() || fire_delay_elapsed()) {
+        set_fire_extinguisher_start();
+        clear_fire_delay_started();
+    }
+    return false;
 }
 
 //======================================
@@ -916,6 +891,8 @@ BOOLEAN paral_Unit(void)
 	swgParalTask(zhuban_data_upload());	//主板数据，以及所有子板探测器状态上传
 	//4G重连
 	swgParalTask(module_4G_reconnect());//4G模块重连
+	// 放在可选任务之前，避免重连标志变化使延时任务的调度序号改变。
+	swgParalTask(fire_extinguisher_delay_start());
 
 	//"CMD2":[10,10,10]即可修改三种上传时间间隔
 	if(!swgIsFlag(_4G_RECONNECT_FLAG)){
@@ -927,7 +904,6 @@ BOOLEAN paral_Unit(void)
 		swgParalTask(send_4G_task_sensor_emergency());//4G模块发送任务_传感器
 		swgParalTask(send_4G_task_update());//4G模块发送任务_更新
 	}
-	swgParalTask(fire_extinguisher_delay_start());//灭火器延时启动
 
 
 	swgEndParalTask;

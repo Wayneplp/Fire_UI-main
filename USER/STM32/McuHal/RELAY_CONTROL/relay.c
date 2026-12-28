@@ -57,6 +57,14 @@ static uint32_t map_key_input(void) {
     return input_status;
 }
 
+// 原按键事件在松开后产生。等待启动时也检查当前电平和释放消抖期间的按键。
+uint8_t fire_delay_stop_pressed(void)
+{
+    uint32_t keys = map_key_input();
+    if (key_state == KEY_STATE_COUNT || key_state == KEY_STATE_RELEASE) keys |= key_value;
+    return (keys & (BIT1 | BIT3)) != 0;
+}
+
 // 按键检测函数
 void check_key_state(void) {
     uint32_t current_value = map_key_input();

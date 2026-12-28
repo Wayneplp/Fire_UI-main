@@ -93,6 +93,7 @@ void process_server_cmd(void);
 void set_fire_delay_started(void);      // 设置火灾延时启动标志位
 void clear_fire_delay_started(void);    // 清除火灾延时启动标志位
 uint8_t get_fire_delay_started(void);   // 获取火灾延时启动标志位状态
+uint8_t fire_delay_elapsed(void);
 
 // 灭火器启动标志位相关函数
 void set_fire_extinguisher_start(void);
@@ -107,7 +108,8 @@ uint8_t get_reset_system_signal(void);
 extern uint8_t zhuban_key_status[8];//仓内主机按键状态
 
 
-extern uint8_t web_signal_fire;//上位机控制灭火器
+extern volatile uint8_t web_signal_fire;
+void cancel_remote_fire_request(void);
 
 #endif
 

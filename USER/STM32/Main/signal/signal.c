@@ -135,6 +135,12 @@ void set_emergency_stop_signal(void)
     // set_manual_mode_signal();//切换手动模式
     emergency_stop_signal = 1;
     emergency_start_signal = 0;  // 设置紧急停止时自动取消紧急启动
+    // 取消尚未输出的请求，避免解除急停后沿用旧的倒计时。
+    if (fire_delay_started || (fire_extinguisher_start && (relay_state & (BIT3 | BIT4)))) {
+        clear_fire_delay_started();
+        clear_fire_extinguisher_start();
+        web_signal_fire = 0;
+    }
 }
 void clear_emergency_start_stop_signal(void)
 {
@@ -215,7 +221,17 @@ uint8_t get_sound_light_status(void)
 }
 
 // 根据系统状态更新继电器状态的总函数
-uint8_t web_signal_fire=0;
+volatile uint8_t web_signal_fire = 0;
+static volatile uint8_t remote_delay_cancelled;
+static uint8_t delay_auto_mode;
+
+void cancel_remote_fire_request(void)
+{
+    // CAN2 撤销后即使同一刷新周期又收到启动，新请求也须重新计时。
+    web_signal_fire = 0;
+    remote_delay_cancelled = 1;
+}
+
 void update_relay_state(void)
 {
     // 保存原始继电器状态用于检测变化
@@ -278,6 +294,18 @@ void update_relay_state(void)
     // }
     // 新逻辑：自动状态下，is_fire_alarm或is_emergency_start激活时继电器动作；
     // 手动状态下，仅is_emergency_start激活时动作，其他情况不动作
+    // 仅处理主板尚未吸合的等待窗口，不改变已运行输出或分区的控制条件。
+    if (relay_state & (BIT3 | BIT4)) {
+        if (fire_delay_stop_pressed()) {
+            is_emergency_stop = 1;
+            web_signal_fire = 0;
+        }
+        if (!is_emergency_start && (fire_delay_started || fire_extinguisher_start) &&
+            (delay_auto_mode != is_auto_mode || (!is_auto_mode && remote_delay_cancelled))) {
+            clear_fire_delay_started();
+            clear_fire_extinguisher_start();
+        }
+    }
     if (is_auto_mode) {
         if ((is_fire_alarm || is_emergency_start) && !is_emergency_stop) {
             if(get_fire_extinguisher_start()){
@@ -528,14 +556,43 @@ void process_server_cmd(void) {
 
 
 // 火灾延时启动标志位相关函数
+static uint16_t fire_delay_last_ms;
+static uint32_t fire_delay_remaining_ms;
+
 void set_fire_delay_started(void)
 {
+    // 继电器任务会重复请求，只在本轮开始时读取已确认的秒数。
+    if (fire_delay_started) return;
+    if (get_emergency_stop_signal()) {
+        web_signal_fire = 0;
+        return;
+    }
+    delay_auto_mode = auto_mode_signal;
+    remote_delay_cancelled = 0;
+    fire_delay_last_ms = (uint16_t)swg1ms;
+    fire_delay_remaining_ms = (uint32_t)all_default_config.fire_delay_default_num * 1000u;
     fire_delay_started = 1;
 }
 
 void clear_fire_delay_started(void)
 {
     fire_delay_started = 0;
+    fire_delay_remaining_ms = 0;
+}
+
+uint8_t fire_delay_elapsed(void)
+{
+    if (!fire_delay_started) return 0;
+    // TIM4 每 65536 ms 回绕。仅对相邻采样做 16 位差，剩余时间保留 32 位。
+    uint16_t now = (uint16_t)swg1ms;
+    uint16_t elapsed = (uint16_t)(now - fire_delay_last_ms);
+    fire_delay_last_ms = now;
+    if (elapsed >= fire_delay_remaining_ms) {
+        fire_delay_remaining_ms = 0;
+        return 1;
+    }
+    fire_delay_remaining_ms -= elapsed;
+    return 0;
 }
 
 uint8_t get_fire_delay_started(void)
