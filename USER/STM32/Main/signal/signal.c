@@ -22,7 +22,8 @@ uint8_t global_fault_signal = 0;  // 用于表示系统中存在故障
 
 // 紧急启动和停止信号量
 uint8_t emergency_start_signal = 0;  // 紧急启动信号量
-uint8_t emergency_stop_signal = 0;   // 紧急停止信号量
+volatile uint8_t emergency_stop_signal = 0;   // 紧急停止信号量
+static uint8_t stop_pending;  // 按键扫描和继电器刷新周期不同
 
 // 自动/手动模式信号量
 uint8_t auto_mode_signal = 0;  // 默认自动模式，1为自动，0为手动，手动模式下不联动
@@ -126,6 +127,7 @@ void clear_global_fault_signal(void)
 void set_emergency_start_signal(void)
 {
     // set_manual_mode_signal();//切换手动模式
+    if (emergency_stop_pressed()) return;
     emergency_start_signal = 1;
     emergency_stop_signal = 0;  // 设置紧急启动时自动取消紧急停止
 }
@@ -134,12 +136,17 @@ void set_emergency_stop_signal(void)
 {
     // set_manual_mode_signal();//切换手动模式
     emergency_stop_signal = 1;
-    emergency_start_signal = 0;  // 设置紧急停止时自动取消紧急启动
+    stop_pending = 1;
+    emergency_start_signal = 0;
+    // 先锁定急停，再撤销远程请求及已排队或就绪的启动。
+    web_signal_fire = 0;
+    clear_fire_delay_started();
+    clear_fire_extinguisher_start();
 }
 void clear_emergency_start_stop_signal(void)
 {
     emergency_start_signal = 0;
-    emergency_stop_signal = 0;
+    if (!emergency_stop_pressed()) emergency_stop_signal = 0;
 }
 
 uint8_t get_emergency_start_signal(void)
@@ -179,7 +186,8 @@ uint8_t get_auto_mode_signal(void)
 // 手动报警信号相关函数
 void set_manual_alarm_signal(void)
 {
-	clear_emergency_start_stop_signal();//手动报警时清除原本紧急停止状态
+    // 手报照常报警，是否允许手报解除急停由按键处理处判断。
+    emergency_start_signal = 0;
     manual_alarm_signal = 1;
 }
 
@@ -215,7 +223,7 @@ uint8_t get_sound_light_status(void)
 }
 
 // 根据系统状态更新继电器状态的总函数
-uint8_t web_signal_fire=0;
+volatile uint8_t web_signal_fire=0;
 void update_relay_state(void)
 {
     // 保存原始继电器状态用于检测变化
@@ -228,6 +236,16 @@ void update_relay_state(void)
     uint8_t is_fault = get_global_fault_signal();
     uint8_t is_emergency_start = get_emergency_start_signal();
     uint8_t is_emergency_stop = get_emergency_stop_signal();
+    // 在下一次刷新前已由新手报解锁时，也必须先执行一次已确认的停止。
+    if (stop_pending) {
+        is_emergency_stop = 1;
+        stop_pending = 0;
+    }
+    // 未吸合时先阻止本轮启动。已吸合的输出沿用按下消抖确认。
+    if ((relay_state & (BIT3 | BIT4)) && emergency_stop_pressed()) {
+        is_emergency_stop = 1;
+        web_signal_fire = 0;
+    }
     uint8_t data[2]={0};
     // 箱上蜂鸣器控制 (BIT0) - 故障或火警时启动
     if (get_sound_light_status() && (is_fault || is_fire_alarm)) {
@@ -304,7 +322,7 @@ void update_relay_state(void)
             relay_state |= (BIT3 | BIT4);  // 关闭继电器4和5
         }
     } else { // 手动模式
-        if ((is_emergency_start && !is_emergency_stop)||web_signal_fire==1) {
+        if (!is_emergency_stop && (is_emergency_start || web_signal_fire == 1)) {
             if(get_fire_extinguisher_start()){
                 if(relay_state&BIT3){
                 data[0]=0x03;

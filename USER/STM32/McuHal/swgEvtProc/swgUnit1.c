@@ -803,6 +803,12 @@ void process_key1_key3_longpress(void)
     static key_longpress_state_t key3_state = KEY_IDLE;
     static uint32_t key3_press_time = 0;
 
+    // 不让急停前或急停期间的长按在释放后解除锁定。
+    uint8_t interrupted;
+    uint8_t blocked = emergency_start_blocked(&interrupted);
+    if (blocked || interrupted) key1_state = key3_state = KEY_IDLE;
+    if (blocked) return;
+
     // 你需要在这里判断key1是否按下
     // b14和c8分别是按键1和按键3，该位为0表示按下
     int key1_is_down = ((GPIOB->IDR & GPIO_Pin_14) == 0); // 按键1按下为0

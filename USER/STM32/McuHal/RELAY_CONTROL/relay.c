@@ -57,10 +57,49 @@ static uint32_t map_key_input(void) {
     return input_status;
 }
 
+#define STOP_KEYS  (BIT1 | BIT3)
+#define START_KEYS (BIT0 | BIT2)
+static volatile uint8_t stop_release_ticks;
+static uint8_t start_release_ticks, cancel_longpress;
+
+// CAN2 中断也要检查实体电平。任一键尚未稳定松开时不允许解锁。
+uint8_t emergency_stop_pressed(void)
+{
+    return stop_release_ticks != 0 || (map_key_input() & STOP_KEYS) != 0;
+}
+
+// 即使急停完全发生在两次长按轮询之间，也要作废原来的计时。
+uint8_t emergency_start_blocked(uint8_t *interrupted)
+{
+    *interrupted = cancel_longpress;
+    cancel_longpress = 0;
+    return start_release_ticks != 0 || emergency_stop_pressed();
+}
+
 // 按键检测函数
 void check_key_state(void) {
     uint32_t current_value = map_key_input();
-    // swgPrt("current_value=%d\n",current_value);
+    static uint8_t stop_ticks[2];
+    uint32_t stop_events = 0;
+
+    // 两路急停分别按下消抖，不等待其他按键松开。
+    if (current_value & STOP_KEYS) {
+        stop_release_ticks = KEY_DEBOUNCE_TIME;
+        start_release_ticks = KEY_DEBOUNCE_TIME;
+        cancel_longpress = 1;
+    } else {
+        if (stop_release_ticks) --stop_release_ticks;
+        if (start_release_ticks) {
+            if (current_value & START_KEYS) start_release_ticks = KEY_DEBOUNCE_TIME;
+            else --start_release_ticks;
+        }
+    }
+    for (unsigned i = 0; i < 2; ++i) {
+        uint32_t bit = i == 0 ? BIT1 : BIT3;
+        if (!(current_value & bit)) stop_ticks[i] = 0;
+        else if (stop_ticks[i] < KEY_DEBOUNCE_TIME && ++stop_ticks[i] == KEY_DEBOUNCE_TIME)
+            stop_events |= bit;
+    }
     switch(key_state) {
         case KEY_STATE_IDLE:
             if(current_value != 0) {  // 有按键按下
@@ -91,7 +130,7 @@ void check_key_state(void) {
         case KEY_STATE_RELEASE:
             if(++key_count >= KEY_DEBOUNCE_TIME) {
                 if(current_value == 0) {  // 确认按键释放
-                    key_signal = key_value;  // 设置信号量
+                    key_signal = key_value & ~STOP_KEYS;  // 急停已在按下时处理
 					swgPrt("key_signal=%d\n",key_signal);
                 }
                 key_state = KEY_STATE_IDLE;
@@ -99,6 +138,7 @@ void check_key_state(void) {
             }
             break;
     }
+    key_signal |= stop_events;
 }
 
 /*8个输入 
@@ -218,21 +258,25 @@ void readkey(void) {
         
         key_signal = 0;  // 清除信号量
     }
-	static uint8_t count=0;
-	static uint8_t flag=0;
-	if(count<100){
-		count++;
-	}
-	else{
-		if((!(GPIOC->IDR&GPIO_Pin_11))&&flag==0){
-			swgPrt("手报按下\n");
-			flag=1;
-			set_manual_alarm_signal();
-			data[0]=2;
-			data[1]=1;
-			store_history_record(control_type,0,data);
-		}
-	}
+    static uint8_t count, flag, hand_release_ticks;
+    uint8_t hand_pressed = !(GPIOC->IDR & GPIO_Pin_11);
+    // 持续按住手报跨过急停释放或上电等待时，只报警，不补解锁。
+    uint8_t new_after_stop = hand_pressed && hand_release_ticks == KEY_DEBOUNCE_TIME &&
+                             get_emergency_stop_signal() && !emergency_stop_pressed();
+    if (hand_pressed) hand_release_ticks = 0;
+    else if (hand_release_ticks < KEY_DEBOUNCE_TIME) ++hand_release_ticks;
+
+    if (count < 100) {
+        ++count;
+    } else if (hand_pressed && (!flag || new_after_stop)) {
+        swgPrt("手报按下\n");
+        flag = 1;
+        if (new_after_stop) clear_emergency_start_stop_signal();
+        set_manual_alarm_signal();
+        data[0] = 2;
+        data[1] = 1;
+        store_history_record(control_type,0,data);
+    }
     
     // #if 1
     // zhuban_status[6]=0;

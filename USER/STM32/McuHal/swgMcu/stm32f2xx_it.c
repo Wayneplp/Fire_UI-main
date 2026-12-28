@@ -721,7 +721,11 @@ void ProcessCAN2_FIFO0(CanRxMsg* RxMessage) {
             break;
 						
 					case 2://灭火器开启
-						web_signal_fire=1;
+                        // 急停按下、释放消抖或锁定期间丢弃启动请求。
+                        if (RxMessage->RTR == CAN_RTR_DATA && RxMessage->DLC > 0 &&
+                            !get_emergency_stop_signal() && !emergency_stop_pressed()) {
+                            web_signal_fire = 1;
+                        }
             break;
 						
 					case 3://灭火器关闭

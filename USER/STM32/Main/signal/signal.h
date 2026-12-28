@@ -14,7 +14,7 @@ extern uint8_t global_fault_signal;  // 用于表示系统中存在故障
 
 // 紧急启动和停止信号量
 extern uint8_t emergency_start_signal;  // 紧急启动信号量
-extern uint8_t emergency_stop_signal;   // 紧急停止信号量
+extern volatile uint8_t emergency_stop_signal;   // 紧急停止信号量
 
 // 自动/手动模式信号量
 extern uint8_t auto_mode_signal;  // 自动模式信号量，1表示自动模式，0表示手动模式
@@ -107,7 +107,7 @@ uint8_t get_reset_system_signal(void);
 extern uint8_t zhuban_key_status[8];//仓内主机按键状态
 
 
-extern uint8_t web_signal_fire;//上位机控制灭火器
+extern volatile uint8_t web_signal_fire;//上位机控制灭火器
 
 #endif
 

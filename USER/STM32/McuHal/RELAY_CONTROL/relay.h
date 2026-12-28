@@ -15,6 +15,8 @@ uint16_t access_out_select(u8 state,u8 can_data,u8 input_data);
 
 void relay_control(uint16_t relay_state);
 void readkey(void);
+uint8_t emergency_stop_pressed(void);
+uint8_t emergency_start_blocked(uint8_t *interrupted);
 
 //BOOLEAN checkKey(void);
 extern uint16_t relay_state;
