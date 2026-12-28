@@ -42,6 +42,7 @@ void Lamp_task(){
 	 }
 	 if(!adc_zhudian_on()){
 		if(!main_power_flag){
+            enable_sound_light();  // 主电故障首次出现
 			swgPrt("主电故障\n");// 
 			data[0]=41;
 			data[1]=41;
@@ -56,6 +57,7 @@ void Lamp_task(){
 	 
 	 if(adc_weidong_on()){
 		if(!battery_fault_flag){
+            enable_sound_light();  // 备电故障首次出现
 		swgPrt("备电故障\n");// 
 		data[0]=41;
 		data[1]=42;
@@ -473,6 +475,64 @@ uint8_t data_u1[3] = {0};
 */
 uint8_t zhuban_status[8]={0};
 uint8_t sensor_fault_list[Extern_ID_num]={0};
+// 中断只锁存有效分区输入的上升沿，不操作声光输出或普通联动计数。
+// 两次扫描之间已恢复的新事件仍可提示，重复报文不再次提示。
+static volatile uint8_t zone_sound_pending;
+void sample_zone_sound(uint8_t id, const uint8_t *input)
+{
+    static uint8_t previous[ziban_ID_num + 1];
+    if (!id || id > ziban_ID_num || id > all_default_config.ziban_default_num ||
+        get_reset_system_signal() || input[0] > 1 || input[1] > 1 || input[2] > 1) return;
+    uint8_t active = input[0] | (input[1] << 1) | (input[2] << 2);
+    if (active & ~previous[id]) zone_sound_pending = 1;
+    previous[id] = active;
+}
+
+// 消音单独跟踪每台探测器的实时通道。历史锁存、等级变化和重报不产生新事件。
+static void check_detector_sound(unsigned id, uint8_t offline_ticks)
+{
+    enum {
+        HEAT = 1, SMOKE = 2, CO = 4, HYDROGEN = 8, VOC = 16,
+        SENSOR_FAULT = 32, DEVICE_FAULT = 64, SUMMARY = 128,
+        WAIT_DETAIL = 256, WAIT_FAULT = 512, OFFLINE_NOTIFIED = 1024
+    };
+    static uint16_t previous[Extern_ID_num];
+    uint16_t active = 0, old, raised;
+    old = previous[id];
+
+    if (!ID_Onlinelist[id]) {
+        // 新离线可能先触发总故障，之后才写历史。两者只提示一次。
+        if (!offline_ticks && !get_global_fault_signal()) old |= WAIT_FAULT;
+        if (!(old & OFFLINE_NOTIFIED) &&
+            (offline_ticks == 200 || ((old & WAIT_FAULT) && get_global_fault_signal()))) {
+            old |= OFFLINE_NOTIFIED;
+            enable_sound_light();
+        }
+        previous[id] = old;
+        return;
+    }
+
+    if (all_sensor_params[id].warning > 1) active |= SUMMARY;
+    if (all_sensor_params[id].temp_alarm_level) active |= HEAT;
+    if (all_sensor_params[id].smoke_alarm_level) active |= SMOKE;
+    if (all_sensor_params[id].co_alarm_level) active |= CO;
+    if (all_sensor_params[id].H2_alarm_level) active |= HYDROGEN;
+    if (all_sensor_params[id].voc_alarm_level) active |= VOC;
+    if (all_sensor_params[id].faults == 2) active |= SENSOR_FAULT;
+    if (all_sensor_params[id].faults == 3) active |= DEVICE_FAULT;
+    raised = active & ~old;
+
+    // 同一火警的汇总帧和温/烟明细可能相隔数秒，先到的帧已提示过。
+    if ((raised & SUMMARY) && ((old | active) & (HEAT | SMOKE))) raised &= ~SUMMARY;
+    if ((active & SUMMARY) && !(active & (HEAT | SMOKE)) &&
+        ((raised & SUMMARY) || (old & WAIT_DETAIL))) active |= WAIT_DETAIL;
+    if ((old & WAIT_DETAIL) && (active & (HEAT | SMOKE)) != (HEAT | SMOKE))
+        raised &= ~(HEAT | SMOKE);
+
+    previous[id] = active;
+    if (raised) enable_sound_light();
+}
+
 void warning_message_task(){
 	//统计在线外接探测器数量并-1s，统计故障数量，统计预警/报警数量，统计最高预警等级
 	uint8_t alive_num=0;//探测器在线数量
@@ -482,9 +542,19 @@ void warning_message_task(){
 	uint8_t warning_highest=0;
 	uint8_t data[2];
 	static uint8_t sensor_offline_log[Extern_ID_num]={0};		//记录已经加入历史记录的离线探测器
-	static uint8_t ziban_offline_log[ziban_ID_num] = {0}; // 记录已加入历史记录的离线子板
+	static uint8_t ziban_offline_log[ziban_ID_num + 1] = {0}; // 记录已加入历史记录的离线子板
+    static uint8_t last_can_errors;
+    uint8_t bus_errors = can_err & 3;
+    uint32_t mask = __get_PRIMASK();
+    __disable_irq();
+    uint8_t zone_event = zone_sound_pending;
+    zone_sound_pending = 0;
+    __set_PRIMASK(mask);
+    if (zone_event || (bus_errors & ~last_can_errors)) enable_sound_light();
+    last_can_errors = bus_errors;
 	for(int i=1;i<all_default_config.detector_default_num+1;i++){
-		if(ID_Onlinelist[i]==0){//探测器未在线,给3s时间确认
+		if (i < Extern_ID_num) check_detector_sound(i, sensor_offline_log[i]);
+        if(ID_Onlinelist[i]==0){//探测器未在线,给3s时间确认
 			//swgPrt("探测器%d未在线,log=%d\n",i,sensor_offline_log[i]);
 			if(sensor_offline_log[i]==200){
 				data[0] = 1;
@@ -582,11 +652,12 @@ void warning_message_task(){
 		}
 	}
 	//子板3个输入作为触发条件
-	for(int i=1;i<all_default_config.ziban_default_num+1;i++){
+	for(int i=1;i<=ziban_ID_num && i<=all_default_config.ziban_default_num;i++){
 		if(ID_Onlinelist_ziban[i]==0){ // 子板未在线
 			// swgPrt("ziban:%d\n",ziban_offline_log[i]);
 			
 			if(ziban_offline_log[i]==10){
+                enable_sound_light();
 				data[0] = 2;
 				data[1] = 1;
 				swgPrt("分区控制器离线%d\n",i);//没这一行会塞住
@@ -759,7 +830,7 @@ void swg100msProc(void)			//90us
 	
 	binding_task();			
 
-    UART4_DMA_Send(screen_send_data.buffer,  screen_send_data.send_len);	//一次将所有的屏幕需要发送的数据发送出去，串口4仅此处进行发送
+    screen_DMA_send();  // 发送前按当前消音状态合并蜂鸣指令
 
 
 

@@ -656,10 +656,7 @@ void swgInitUart4(void)
 
 // 添加 DMA 发送函数
 void UART4_DMA_Send(uint8_t* buffer, uint32_t size) {
-	if(size==0){
-		// swgPrt("UART4_DMA_Send: size is 0\n");
-		return;
-	}
+    if (!buffer || size == 0 || size > sizeof(screen_buffer)) return;
 	// else if(log_display){
 	// 	swgPrt("UART4_DMA_Send: size is %d\n", size);
 	// }
@@ -670,8 +667,9 @@ void UART4_DMA_Send(uint8_t* buffer, uint32_t size) {
     DMA_Cmd(DMA1_Stream4, DISABLE);
     while(DMA_GetCmdStatus(DMA1_Stream4) != DISABLE);
     
-    // 设置内存地址和发送大小
-    DMA1_Stream4->M0AR = (uint32_t)buffer;
+    // 发送期间前台会继续组装屏幕数据，不能覆盖正在发送的蜂鸣指令。
+    memcpy(screen_buffer, buffer, size);
+    DMA1_Stream4->M0AR = (uint32_t)screen_buffer;
     DMA1_Stream4->NDTR = size;
     
     // 清除传输完成标志
@@ -1200,7 +1198,9 @@ void RT_store(char c){
                 switch(RT_data[1]){
                     case 0x01: KEY_SetFlag(KEY_CONFIRM); break;
                     case 0x02: KEY_SetFlag(KEY_RESET); break;
-                    case 0x04: KEY_SetFlag(KEY_MUTE); break;
+                    case 0x04: // 按键板连续发送两份相同的消音键码
+                        if (RT_data[2] == 0x04) KEY_SetFlag(KEY_MUTE);
+                        break;
                     case 0x08: KEY_SetFlag(KEY_SELF_CHECK); break;
                     case 0x10: KEY_SetFlag(KEY_UP); break;
                     case 0x20: KEY_SetFlag(KEY_DOWN); break;

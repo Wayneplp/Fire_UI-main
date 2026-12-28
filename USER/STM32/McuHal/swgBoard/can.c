@@ -534,7 +534,7 @@ void Submodule(uint8_t data){
 
 
 sensor_Params all_sensor_params[Extern_ID_num]={0};
-ziban_Params can_ziban_data[ziban_ID_num]={0};
+ziban_Params can_ziban_data[ziban_ID_num + 1]={0};
 
 
 

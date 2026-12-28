@@ -336,6 +336,24 @@ uint8_t screen_current_page_temp = 0;//用于存储当前在哪一页，便于薄膜按键控制
 
 uint8_t KEY_screen_dir=0;
 
+// 按键板只上报按下事件。连续重复帧只切换一次，两次无帧扫描后重新接受按键。
+static void check_mute_key(void)
+{
+    static uint8_t quiet_ticks;
+    if (!KEY_GetFlag(KEY_MUTE)) {
+        if (quiet_ticks) --quiet_ticks;
+        return;
+    }
+    KEY_ClearFlag(KEY_MUTE);
+    if (!quiet_ticks) {
+        uint8_t data[HISTORY_DATA_LEN] = {1, 2};
+        toggle_sound_light();
+        if (log_display) swgPrt("用户点击：消音\n");
+        store_history_record(control_type, 0, data);
+    }
+    quiet_ticks = 2;
+}
+
 void KEY_Check(void)
 {
 	// swgPrt("screen_current_page_temp: %x\n",screen_current_page_temp);
@@ -375,18 +393,7 @@ void KEY_Check(void)
         KEY_ClearFlag(KEY_RESET);
     }
 
-    // 检查消音键
-    if(KEY_GetFlag(KEY_MUTE)) {
-        if(log_display) {
-            swgPrt("用户点击：消音\n");
-            // print_current_time();
-        }
-        data[0]=1;
-        data[1]=2;
-        store_history_record(control_type,0,data);
-        toggle_sound_light();//切换声光报警器状态
-        KEY_ClearFlag(KEY_MUTE);
-    }
+    check_mute_key();
 
     // 检查自检键
     if(KEY_GetFlag(KEY_SELF_CHECK)) {

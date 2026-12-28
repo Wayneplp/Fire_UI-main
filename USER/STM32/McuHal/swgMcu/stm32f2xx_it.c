@@ -655,6 +655,12 @@ void ProcessCAN1_FIFO0(CanRxMsg* RxMessage) {
 	else if(RxMessage->ExtId>>24==0x1E){
     //分区及控制器报文
 		ID=0xFF&(RxMessage->ExtId)>>16;
+    if (ID == 0 || ID > ziban_ID_num) return;
+    if ((RxMessage->ExtId & 0xFF00FFFFu) == 0x1E0000F5u &&
+        RxMessage->IDE == CAN_Id_Extended && RxMessage->RTR == CAN_RTR_DATA &&
+        (RxMessage->DLC == 3 || RxMessage->DLC == 5)) {
+        sample_zone_sound(ID, RxMessage->Data);
+    }
     if(ID<all_default_config.ziban_default_num+1){
         can_ziban_data[ID].alive=20;	//刷新在线状态
       }

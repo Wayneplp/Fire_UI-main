@@ -126,6 +126,7 @@ void clear_global_fault_signal(void)
 void set_emergency_start_signal(void)
 {
     // set_manual_mode_signal();//切换手动模式
+    if (!emergency_start_signal) enable_sound_light();
     emergency_start_signal = 1;
     emergency_stop_signal = 0;  // 设置紧急启动时自动取消紧急停止
 }
@@ -180,6 +181,7 @@ uint8_t get_auto_mode_signal(void)
 void set_manual_alarm_signal(void)
 {
 	clear_emergency_start_stop_signal();//手动报警时清除原本紧急停止状态
+    if (!manual_alarm_signal) enable_sound_light();
     manual_alarm_signal = 1;
 }
 
@@ -197,16 +199,21 @@ uint8_t get_manual_alarm_signal(void)
 void enable_sound_light(void)
 {
     sound_light_enable = 1;
+    LED_Off(LED_MUTE);
 }
 
 void disable_sound_light(void)
 {
     sound_light_enable = 0;
+    LED_On(LED_MUTE);
+    BUZZER_On(0);
+    BUZZER_Send(0);  // 覆盖本轮待发的蜂鸣指令
 }
 
 void toggle_sound_light(void)
 {
-    sound_light_enable = !sound_light_enable;
+    if (sound_light_enable) disable_sound_light();
+    else enable_sound_light();
 }
 
 uint8_t get_sound_light_status(void)

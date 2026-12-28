@@ -36,16 +36,23 @@ void screen_DMA_add_data(uint8_t* data, uint16_t len)
     screen_send_data.send_len += len;
 }
 
-// 发送数据 
+// 蜂鸣请求与界面数据分开暂存，实际发送前再检查消音状态。
+static uint8_t buzzer_pending;
+static uint8_t buzzer_ticks;
+
 void screen_DMA_send(void)
 {
-    // 检查是否有数据需要发送
-    if(screen_send_data.send_len == 0) {
-        return;
+    if (buzzer_pending) {
+        uint8_t cmd[8] = {0x5A, 0xA5, 0x05, 0x82, 0x00, 0xA0, 0, 0};
+        if (screen_send_data.send_len + sizeof(cmd) <= SCREEN_BUFFER_SIZE) {
+            if (get_sound_light_status()) cmd[7] = buzzer_ticks;
+            screen_DMA_add_data(cmd, sizeof(cmd));
+            buzzer_pending = 0;
+        }
     }
-    
-    UART4_DMA_Send(screen_send_data.buffer, screen_send_data.send_len);
-    screen_send_data.send_len = 0;
+    if (screen_send_data.send_len) {
+        UART4_DMA_Send(screen_send_data.buffer, screen_send_data.send_len);
+    }
 }
 
 // 定义全局变量
@@ -239,57 +246,24 @@ void screen_send(void)
  */
 void BUZZER_Send(uint16_t value)
 {
-    // 蜂鸣器控制指令: 5A A5 05 82 00A0 00 XX
-    uint8_t buzzer_cmd[] = {
-        0x5A, 0xA5, 0x05, 0x82, 0x00, 0xA0, 0x00, 0x7D
-    };
-    
-    // 将输入值除以8后放入最后一个字节
-    buzzer_cmd[7] = (uint8_t)(value / 8);
-    // //UART4_DMA_Send(buzzer_cmd, sizeof(buzzer_cmd));
-    // for(uint16_t i=0;i<8;i++)
-    // {
-    //     ptb4(buzzer_cmd[i]);
-    // }
-    screen_DMA_add_data(buzzer_cmd, sizeof(buzzer_cmd));
+    // 迪文屏 0x00A0 的单位是 8 ms。消音覆盖尚未发出的响铃请求。
+    buzzer_ticks = get_sound_light_status() ? (uint8_t)(value / 8) : 0;
+    buzzer_pending = 1;
 }
 
-uint8_t BUZZER_status=0;
-#if 0
-void BUZZER_On(void)
-{
-    BUZZER_status=1;
-}
-void BUZZER_Off(void)
-{
-    BUZZER_status=0;
-}
-void BUZZER_Tog(void)
-{
-    BUZZER_status=1-BUZZER_status;
-}
-#endif
+static uint8_t BUZZER_status;
 
-//直接是控制蜂鸣器开多久，单位是10ms，最大设置成100
-void BUZZER_On(uint8_t status){
-    if(status == 0) {
-        BUZZER_status = 0;
-    } else {
-        if(status > 100) {
-            status = 100;
-        }
-        BUZZER_status = (status > BUZZER_status) ? status : BUZZER_status;
-    }
+void BUZZER_On(uint8_t status)
+{
+    BUZZER_status = status > 100 ? 100 : status;
 }
+
 void BUZZER_Check(void)
 {
-    if(!get_sound_light_status()&&(LED_IsOn(LED_MUTE)||BUZZER_status==0))
-    {
-        return;
-    }
-    BUZZER_Send(BUZZER_status*10);
-    
-}   
+    // 消音灯只负责显示。自检或刷新灯时不改变蜂鸣器的许可状态。
+    if (get_sound_light_status()) BUZZER_Send(BUZZER_status * 10);
+    BUZZER_status = 0;
+}
 
 int sensor_view_temp=1;//之前说过探测器id号会按照顺序定义id号，所以这里离线显示没问题
 void sensor_screen_send(int sensor_view) {

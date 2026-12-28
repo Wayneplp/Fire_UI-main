@@ -163,7 +163,7 @@ void utInitUart(void);
 
 //uint8_t ID_Onlinelist[MAX_ID_NUM]={0};
 uint8_t ID_Onlinelist[Extern_ID_num]={0};//目前接了2,5,6号
-uint8_t ID_Onlinelist_ziban[ziban_ID_num]={0};//
+uint8_t ID_Onlinelist_ziban[ziban_ID_num + 1]={0};//
 
 void update_Onlinelist(){
 	for(int i=0;i<Extern_ID_num;i++){
@@ -171,7 +171,7 @@ void update_Onlinelist(){
 			ID_Onlinelist[i]=1;
 			}
 		}
-	for(int i=0;i<ziban_ID_num;i++){
+	for(int i=1;i<=ziban_ID_num;i++){
 		if(can_ziban_data[i].alive){
 			ID_Onlinelist_ziban[i]=1;
 			}

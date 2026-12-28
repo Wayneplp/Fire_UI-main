@@ -80,6 +80,7 @@ extern uint8_t zhuban_status[];//主板用于上传所有探测器及子板状态的数组
 
 BOOLEAN swgTest(void);
 
+void sample_zone_sound(uint8_t id, const uint8_t *input);
 void warning_message_task(void);	//处理外接传感器报警信息以及子板输入作为trig
 
 //------------------------------------------------------------------------------
