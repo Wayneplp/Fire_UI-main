@@ -534,7 +534,7 @@ void Submodule(uint8_t data){
 
 
 sensor_Params all_sensor_params[Extern_ID_num]={0};
-ziban_Params can_ziban_data[ziban_ID_num]={0};
+ziban_Params can_ziban_data[ziban_ID_num + 1]={0};
 
 
 
@@ -592,6 +592,7 @@ void can_initQueue(can_send_queue *q) {
 
 void can1_enqueue(uint32_t ID,uint8_t* data,uint8_t len){  
 	can_send_queue* q=&can1_queue;
+    if (len > sizeof(q->node[0].data)) return;
 	if(q->len==can_queue_maxsize){
 		swgPrt("队列1满%d\n",q->len);
 		return;
@@ -599,9 +600,8 @@ void can1_enqueue(uint32_t ID,uint8_t* data,uint8_t len){
 	//swgPrt("进队%d\n",ID);
 	q->node[q->tail].ID=ID;
 	q->node[q->tail].len=len;
-    for (int i = 0; i < 8; i++) {
-        q->node[q->tail].data[i] = data[i];
-    }
+    // 分区控制命令只有两个字节，不能固定读取八字节。
+    memcpy(q->node[q->tail].data, data, len);
 	q->tail=(q->tail+1)%can_queue_maxsize;//tail后移一位并存储新节点
 	q->len++;
 }
@@ -612,7 +612,16 @@ BOOLEAN can1_dequeue(){
 		return 0;
 		}
 	//执行发送操作
-	can_tx1_extend(q->node[q->head].ID,q->node[q->head].data,q->node[q->head].len);
+    can_send_Node *node = &q->node[q->head];
+    // 等待发送期间可能已切换模式、急停或复位。只撤销失效的开命令。
+    if ((node->ID & 0xFF00FFFFu) == 0x1E00F500u && node->len == 2) {
+        unsigned id = (node->ID >> 16) & 0xFFu;
+        for (unsigned j = 0; j < 2; ++j) {
+            if (node->data[j] && (!ziban_output_allowed(id, j) || !can_ziban_data[id].relay[j]))
+                node->data[j] = 0;
+        }
+    }
+    can_tx1_extend(node->ID, node->data, node->len);
 	q->head=(q->head+1)%can_queue_maxsize;
 	q->len--;
 	return true;

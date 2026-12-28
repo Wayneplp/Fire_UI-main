@@ -448,9 +448,11 @@ void Init_out_trig(void) {
 	// 2、3级触发条件32~max_trig-1
 	for(uint32_t i = main_IN_base; i < max_trig; i++) {
 		trig_maps[i].cnt1 = 0;
+        trig_maps[i].cnt2 = 0;
+        trig_maps[i].cnt3 = 0;
 		trig_maps[i].IS_trig = 0;
 		for(int j = 0; j < l_max_num; j++) {
-			if(IO_relation[j][i]!=0&&IO_relation[j][i]!=255) {
+			if(IO_relation[j][i]!=0&&IO_relation[j][i]<max_out) {
 				trig_maps[i].l2_relay[j] = IO_relation[j][i];
 				trig_maps[i].cnt2++;
 			} else {
@@ -458,7 +460,7 @@ void Init_out_trig(void) {
 			}
 		}
 		for(int j = l3_base; j < 2*l_max_num; j++) {
-			if(IO_relation[j][i]!=0&&IO_relation[j][i]!=255) {
+			if(IO_relation[j][i]!=0&&IO_relation[j][i]<max_out) {
 				trig_maps[i].l3_relay[j-l3_base] = IO_relation[j][i];
 				trig_maps[i].cnt3++;
 				}
@@ -589,13 +591,7 @@ void set_trig(uint32_t ID){
 		data[1] = id;
 		store_history_record(warning_type,id,data);
 	}
-	else if(id>=300&&id<500){//300-399子板触发，需要注意id号范围是0-255
-		id=id-300;
-		data[0]=33;
-		data[1]=id;
-		store_history_record(warning_type,id,data);
-		swgPrt("子板触发: %d号%s\n",id,"触发");
-	}
+    // 分区报警由 scan_ziban_alarms 独立记录，联动计数仅在自动模式更新。
 	//触发对应输出相关处理
 	trig_maps[ID].IS_trig=1;
 	swgPrt("##set%d\n",ID);
@@ -641,29 +637,26 @@ void clr_trig(uint32_t ID){
 	store_history_record(type,ID,data);
 }
 //更新输出开启状况
-void OUT_judge(){
-	for(uint8_t i=1;i<max_out;i++){
-		// 输出被固定了，所以这里不再处理
-		if(i >= 1 && i <= 8) {
-			continue;
-		}
-		if(!auto_mode_signal){//手动模式
-			//swgPrt("手动模式%d\n",i);
-			out_configs[i].Is_opened=out_configs[i].web;
-			}
-		else{//自动
-			if(out_configs[i].l2_cnt){//只要有就触发
-				out_configs[i].Is_opened=1;
-				}
-			else if((out_configs[i].threshold)&&(out_configs[i].l3_cnt>(out_configs[i].threshold-1))){
-				//三级触发，首先判断是否有设置这个三级触发，如果为0表示没有设置3级触发也就不会进行检测超过阈值触发
-				out_configs[i].Is_opened=1;
-				}
-			else{
-				out_configs[i].Is_opened=0;//自动情况下触发条件不具备直接关
-				}
-			}
-		}
+static uint8_t output_requested(const OUT_Config *out)
+{
+    if (!auto_mode_signal) return out->web == 1;
+    return out->l2_cnt != 0 || (out->threshold != 0 && out->l3_cnt >= out->threshold);
+}
+
+void OUT_judge(void)
+{
+    // 主板 1..8 仍由 update_relay_state 控制。
+    for (unsigned i = 9; i < max_out; ++i) {
+        out_configs[i].Is_opened = output_requested(&out_configs[i]);
+    }
+}
+
+uint8_t ziban_output_allowed(unsigned id, unsigned channel)
+{
+    if (id == 0 || id > ziban_ID_num || id > all_default_config.ziban_default_num ||
+        channel >= 2 || !ID_Onlinelist_ziban[id] || !can_ziban_data[id].alive ||
+        get_reset_system_signal() || get_emergency_stop_signal()) return 0;
+    return output_requested(&out_configs[ziban_OUT_base + 2 * id + channel]);
 }
 
 void OUT_execute(){
@@ -696,34 +689,20 @@ void OUT_execute(){
 		}//控制1-8号继电器正常工作，且按照输出中1表示开启
 	#endif
 	//子板继电器通过can去发送开关
-	for(int i=0;i<ziban_ID_num;i++){
-		if(can_ziban_data[i].relay[0]!=out_configs[ziban_OUT_base+2*i].Is_opened){
-			can_ziban_data[i].relay[0]=out_configs[ziban_OUT_base+2*i].Is_opened;
-			if(out_configs[ziban_OUT_base+2*i].Is_opened){
-				swgPrt("open: %d\n",ziban_OUT_base+2*i);				
-				uint8_t data[2] = {4, 11}; // 4代表分区控制器，11代表1号输出
-				store_history_record(control_type, i, data);
-				}
-			else{
-				swgPrt("close: %d\n",ziban_OUT_base+2*i);
-				uint8_t data[2] = {4, 10}; // 4代表分区控制器，10代表1号关闭
-				store_history_record(control_type, i, data);
-				}
-			}
-		if(can_ziban_data[i].relay[1]!=out_configs[ziban_OUT_base+2*i+1].Is_opened){
-			can_ziban_data[i].relay[1]=out_configs[ziban_OUT_base+2*i+1].Is_opened;
-			if(out_configs[ziban_OUT_base+2*i+1].Is_opened){
-				swgPrt("open: %d\n",ziban_OUT_base+2*i+1);
-				uint8_t data[2] = {4, 21}; // 4代表分区控制器，21代表2号输出
-				store_history_record(control_type, i, data);
-				}
-			else{
-				swgPrt("close: %d\n",ziban_OUT_base+2*i+1);
-				uint8_t data[2] = {4, 20}; // 4代表分区控制器，20代表2号关闭
-				store_history_record(control_type, i, data);
-				}
-			}
-		}
+    // 保留原表的输出编号。只在已配置且在线的分区上记录命令状态变化。
+    for (unsigned i = 1; i <= ziban_ID_num && i <= all_default_config.ziban_default_num; ++i) {
+        if (!ID_Onlinelist_ziban[i] || !can_ziban_data[i].alive) continue;
+        for (unsigned j = 0; j < 2; ++j) {
+            uint8_t output = ziban_OUT_base + 2 * i + j;
+            uint8_t state = out_configs[output].Is_opened;
+            if (!ziban_output_allowed(i, j)) state = 0;
+            if (can_ziban_data[i].relay[j] != state) {
+                uint8_t data[2] = {4, (j + 1) * 10 + state};
+                can_ziban_data[i].relay[j] = state;
+                store_history_record(control_type, i, data);
+            }
+        }
+    }
 }
 //=====================================================================================================
 

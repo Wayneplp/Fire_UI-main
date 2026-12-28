@@ -101,6 +101,7 @@ void clr_trig(uint32_t ID);
 //更新输出开启状况
 void OUT_judge(void);
 //输出执行
+uint8_t ziban_output_allowed(unsigned id, unsigned channel);
 void OUT_execute(void);
 
 // Add with other function declarations

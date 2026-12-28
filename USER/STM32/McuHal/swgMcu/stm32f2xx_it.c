@@ -384,7 +384,7 @@ void UART4_IRQHandler(void)
                         }
                         else if((RxBuffer[4]&0xFF)==0x62){
                             if(RxBuffer[5]==0x25){   //分区及控制器数量+1
-                              if(all_default_config.ziban_num_temp<200){
+                              if(all_default_config.ziban_num_temp<ziban_ID_num){
                                 all_default_config.ziban_num_temp = all_default_config.ziban_num_temp+1;
                               }
                             }
@@ -394,6 +394,7 @@ void UART4_IRQHandler(void)
                               }
                             }
                             else if(RxBuffer[5]==0x35){   //分区及控制器数量确认
+                              if (all_default_config.ziban_num_temp > ziban_ID_num) return;
                               all_default_config.ziban_default_num = all_default_config.ziban_num_temp;
                             }
                             else {
@@ -652,17 +653,13 @@ void ProcessCAN1_FIFO0(CanRxMsg* RxMessage) {
 		//swgPrt("sensor_state=%x\n",all_sensor_params[ID].sensor_enable_state);
 		//swgPrt("ID%d\n",ID);
 		}
-	else if(RxMessage->ExtId>>24==0x1E){
-    //分区及控制器报文
-		ID=0xFF&(RxMessage->ExtId)>>16;
-    if(ID<all_default_config.ziban_default_num+1){
-        can_ziban_data[ID].alive=20;	//刷新在线状态
-      }
-    // swgPrt("ID=%d\n",ID);
-		for(int i=0;i<3;i++){
-			can_ziban_data[ID].input[i]=RxMessage->Data[i];
-		}
-	}
+  else if ((RxMessage->ExtId & 0xFF00FFFFu) == 0x1E0000F5u) {
+      // 分区上报有三字节及五字节两版，后两字节只是命令回显。
+      if (RxMessage->IDE != CAN_Id_Extended || RxMessage->RTR != CAN_RTR_DATA ||
+          (RxMessage->DLC != 3 && RxMessage->DLC != 5)) return;
+      ID = (uint8_t)(RxMessage->ExtId >> 16);
+      ziban_receive_inputs(ID, RxMessage->Data);
+  }
 }
 
 void CAN1_RX0_IRQHandler(void)

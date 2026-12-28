@@ -47,6 +47,8 @@ uint8_t zhuban_key_status[8]={0};//仓内主机按键状态
 uint8_t main_power_flag=0;
 uint8_t battery_fault_flag=0;
 // 更新总信号量的函数
+// 分区火警参与总报警和声光指示，不能绕过分区联动表启动主板灭火输出。
+static uint8_t main_fire_latched;
 void update_global_signals(void)
 {
     if(!get_reset_system_signal()){
@@ -57,7 +59,9 @@ void update_global_signals(void)
         // 检查是否存在火灾信号，一旦发生火灾信号，不能关闭报警信号，即使点了紧急停止，也只是停掉了灭火器，并没有停掉警报，并且需求上就是这么说的
         // global_fire_signal = (global_fire_signal||sensor_fire_signal||manual_alarm_signal);
         // 火灾报警是从 自己信号||传感器火灾信号||手动报警信号||紧急启动信号量
-        global_fire_signal = (global_fire_signal||sensor_fire_signal || manual_alarm_signal||get_emergency_start_signal());
+        main_fire_latched = main_fire_latched || sensor_fire_signal ||
+                            manual_alarm_signal || get_emergency_start_signal();
+        global_fire_signal = main_fire_latched || ziban_warning_num;
         // 检查是否存在故障信号
         static float tmp=0;
 		// 做一阶低通滤波 / 指数滑动平均 EWMA
@@ -78,6 +82,7 @@ void update_global_signals(void)
         
     }
 	else{
+        main_fire_latched = 0;
         global_fire_signal = 0;
         global_fault_signal = 0;
         global_alarm_signal = 0;
@@ -279,7 +284,7 @@ void update_relay_state(void)
     // 新逻辑：自动状态下，is_fire_alarm或is_emergency_start激活时继电器动作；
     // 手动状态下，仅is_emergency_start激活时动作，其他情况不动作
     if (is_auto_mode) {
-        if ((is_fire_alarm || is_emergency_start) && !is_emergency_stop) {
+        if ((main_fire_latched || is_emergency_start) && !is_emergency_stop) {
             if(get_fire_extinguisher_start()){
                 if(relay_state&BIT3){
                 data[0]=0x03;

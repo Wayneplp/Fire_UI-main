@@ -327,6 +327,8 @@ void BIND_Cmd(void)
 					break;
 				case 13://设置分区及控制器数量
 					swgPrt("设置分区及控制器数量\n");
+                    if (value < 0 || value > ziban_ID_num) break;
+                    all_default_config.ziban_num_temp = value;
 					all_default_config.ziban_default_num = value;
 					swgPrt("all_default_config.ziban_default_num=%d\n",all_default_config.ziban_default_num);
 					save_config();
@@ -630,9 +632,10 @@ BOOLEAN ziban_data_upload(){
 	swgBeginTask;
 	while(1){
 	for(i=1;i<ziban_ID_num+1;i++){//1-40
-		if(ID_Onlinelist_ziban[i]){
-			sensor_2_send(i);
-			}
+            if (i <= all_default_config.ziban_default_num && ID_Onlinelist_ziban[i]) {
+                sensor_2_send(i);
+                ziban_repeat_active_alarms(i);
+            }
 		swgDelayXms(49);
 		}
 	}
@@ -656,10 +659,9 @@ BOOLEAN ziban_OUT_task(){					//发送继电器控制信息
 	while(1){
 		while(i<ziban_ID_num){
 			i+=1;
-			if(ID_Onlinelist_ziban[i]){
-				ziban_OUT(i, can_ziban_data[i].relay);
-				
-			}
+            if (i <= all_default_config.ziban_default_num && ID_Onlinelist_ziban[i]) {
+                ziban_OUT(i, can_ziban_data[i].relay);
+            }
 				swgDelayXms(9);
 		}
 		i=0;

@@ -363,7 +363,7 @@ void partition_screen_send(int partition_view) {
         }
     }
     else if(partition_view == 1) {
-        if(partition_view_temp < all_default_config.ziban_default_num) {
+        if(partition_view_temp < ziban_ID_num && partition_view_temp < all_default_config.ziban_default_num) {
             partition_view_temp++;
         }
         else{
@@ -769,7 +769,7 @@ void screen_touch_task(void)
         case 0x68:  // 保存配置
             swgPrt("save config\n");
 			save_config();
-            set_reset_system_signal();
+            // 普通保存只排队写 Flash，不置位或清除真正的系统复位标志。
             break;
         default:
             swgPrt("not found operation:%x\n",screen_operation_flag);
@@ -1119,9 +1119,10 @@ void screen_task(uint32_t dir,uint8_t key){
             break;  
         case 0x9240:
             switch(key){
-                case 1: if(all_default_config.ziban_num_temp<40) all_default_config.ziban_num_temp++;break;//分区数量增加
+                case 1: if(all_default_config.ziban_num_temp<ziban_ID_num) all_default_config.ziban_num_temp++;break;//分区数量增加
                 case 2: if(all_default_config.ziban_num_temp>0) all_default_config.ziban_num_temp--;break;//分区数量减少
                 case 3: global_dir=0x9200; local_dir=0x9200; change_screen_page(2); 
+                        if (all_default_config.ziban_num_temp > ziban_ID_num) break;
                         all_default_config.ziban_default_num = all_default_config.ziban_num_temp;
                         screen_operation_flag = 0x68;  // 保存配置
                         break;

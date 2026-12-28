@@ -233,7 +233,7 @@ BOOLEAN self_check_task(void){
             swgDelayXms(88);//直接取100可能会出现时间不准导致200ms才进来
             print_buffer[0] = '\0';
 //					swgPrt("time6:%d\n",swg1ms);
-            for(;Ex_i<ziban_ID_num;Ex_i++){
+            for(Ex_i=1;Ex_i<=ziban_ID_num;Ex_i++){
                 if(can_ziban_data[Ex_i].alive){
                     sprintf(print_buffer + strlen(print_buffer), " %d号", Ex_i); // 在尾部追加
                 }

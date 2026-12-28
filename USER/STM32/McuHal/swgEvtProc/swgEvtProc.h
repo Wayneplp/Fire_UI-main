@@ -26,7 +26,7 @@ void swg5minProc(void);
 #endif
 #define Extern_ID_num	200		//外接传感器数量
 // #define Extern_ID_num	all_default_config.detector_default_num		//外接传感器数量
-#define ziban_ID_num	40	//子板数量
+#define ziban_ID_num	40	//分区地址为 1..40，以地址索引的数组须保留 0 号槽
 
 extern uint16_t MAX_TEMP;
 extern uint16_t MAX_CO;
@@ -80,6 +80,9 @@ extern uint8_t zhuban_status[];//主板用于上传所有探测器及子板状态的数组
 
 BOOLEAN swgTest(void);
 
+extern uint8_t ziban_warning_num;
+void ziban_receive_inputs(uint8_t id, const uint8_t *inputs);
+void ziban_repeat_active_alarms(uint8_t id);
 void warning_message_task(void);	//处理外接传感器报警信息以及子板输入作为trig
 
 //------------------------------------------------------------------------------

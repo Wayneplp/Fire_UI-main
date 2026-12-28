@@ -584,6 +584,7 @@ void store_history_record(uint8_t type, uint8_t id, uint8_t* data) {
             break;
         default:
             swgPrt("store_history_record:type error1\n");
+            return;  // 未知记录类型没有对应的历史环形队列
     }
     
     // 2. 计算写入位置

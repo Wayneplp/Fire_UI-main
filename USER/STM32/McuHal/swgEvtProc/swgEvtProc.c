@@ -473,6 +473,94 @@ uint8_t data_u1[3] = {0};
 */
 uint8_t zhuban_status[8]={0};
 uint8_t sensor_fault_list[Extern_ID_num]={0};
+// 中断只更新最新输入及本扫描周期内见过的报警，不在中断里写历史或操作继电器。
+static volatile uint8_t ziban_pending[ziban_ID_num + 1];
+static volatile uint8_t ziban_auto_sample[ziban_ID_num + 1];
+static uint8_t ziban_reported[ziban_ID_num + 1];
+
+void ziban_receive_inputs(uint8_t id, const uint8_t *inputs)
+{
+    if (id == 0 || id > ziban_ID_num || id > all_default_config.ziban_default_num ||
+        get_reset_system_signal()) return;
+    if (inputs[0] > 1 || inputs[1] > 1 || inputs[2] > 1) return;
+
+    memcpy(can_ziban_data[id].input, inputs, 3);
+    ziban_pending[id] |= inputs[0] | (inputs[1] << 1) | (inputs[2] << 2);
+    ziban_auto_sample[id] = auto_mode_signal && !get_emergency_stop_signal();
+    can_ziban_data[id].alive = 20;
+}
+
+// 0x02 定期上报时补发仍然有效的报警。上位机按原事件键去重，
+// 不重复写入本机历史，不重复打印，也不增加联动计数。
+void ziban_repeat_active_alarms(uint8_t id)
+{
+    if (id == 0 || id > ziban_ID_num || id > all_default_config.ziban_default_num ||
+        get_reset_system_signal() || !can_ziban_data[id].alive) return;
+    for (unsigned j = 0; j < 3; ++j) {
+        if ((ziban_reported[id] & (1u << j)) && can_ziban_data[id].input[j]) {
+            uint8_t event = 3 * id + j;
+            uint8_t frame[8] = {33, event, event, warning_type};
+            can2_web_upload(0x10, frame, sizeof(frame), warning_type);
+        }
+    }
+}
+
+static uint8_t scan_ziban_alarms(void)
+{
+    static uint8_t offline[ziban_ID_num + 1];
+    uint8_t online = 0;
+    for (unsigned i = 1; i <= ziban_ID_num; ++i) {
+        uint8_t active, seen, auto_sample;
+        uint32_t mask = __get_PRIMASK();
+        __disable_irq();
+        if (i > all_default_config.ziban_default_num) {
+            can_ziban_data[i].alive = 0;
+            ziban_pending[i] = 0;
+            ziban_auto_sample[i] = 0;
+            offline[i] = 0;
+            __set_PRIMASK(mask);
+            continue;
+        }
+        if (!can_ziban_data[i].alive) {
+            __set_PRIMASK(mask);
+            if (offline[i] == 10) {
+                uint8_t fault[2] = {2, 1};
+                store_history_record(fault_type, i, fault);
+            }
+            if (offline[i] < 11) ++offline[i];
+            continue;
+        }
+        --can_ziban_data[i].alive;
+        active = can_ziban_data[i].input[0] | (can_ziban_data[i].input[1] << 1)
+               | (can_ziban_data[i].input[2] << 2);
+        seen = ziban_pending[i] | active;
+        auto_sample = ziban_auto_sample[i];
+        ziban_auto_sample[i] = 0;
+        ziban_pending[i] = 0;
+        __set_PRIMASK(mask);
+
+        offline[i] = 0;
+        ++online;
+        for (unsigned j = 0; j < 3; ++j) {
+            uint8_t bit = 1u << j;
+            uint8_t event = 3 * i + j;
+            if (!(seen & bit)) continue;
+            // 两种模式都锁存首次报警，沿用现有复位清除机制。
+            if (!(ziban_reported[i] & bit)) {
+                uint8_t alarm[2] = {33, event};
+                ziban_reported[i] |= bit;
+                store_history_record(warning_type, event, alarm);
+            }
+            ziban_warning_num = 1;
+            // 手动、急停期间的旧帧及已消失的脉冲只报警，不补发联动。
+            if ((active & bit) && auto_sample && auto_mode_signal && !get_emergency_stop_signal()) {
+                set_trig(ziban_IN_base + event);
+            }
+        }
+    }
+    return online;
+}
+
 void warning_message_task(){
 	//统计在线外接探测器数量并-1s，统计故障数量，统计预警/报警数量，统计最高预警等级
 	uint8_t alive_num=0;//探测器在线数量
@@ -482,7 +570,6 @@ void warning_message_task(){
 	uint8_t warning_highest=0;
 	uint8_t data[2];
 	static uint8_t sensor_offline_log[Extern_ID_num]={0};		//记录已经加入历史记录的离线探测器
-	static uint8_t ziban_offline_log[ziban_ID_num] = {0}; // 记录已加入历史记录的离线子板
 	for(int i=1;i<all_default_config.detector_default_num+1;i++){
 		if(ID_Onlinelist[i]==0){//探测器未在线,给3s时间确认
 			//swgPrt("探测器%d未在线,log=%d\n",i,sensor_offline_log[i]);
@@ -581,45 +668,7 @@ void warning_message_task(){
 			#endif
 		}
 	}
-	//子板3个输入作为触发条件
-	for(int i=1;i<all_default_config.ziban_default_num+1;i++){
-		if(ID_Onlinelist_ziban[i]==0){ // 子板未在线
-			// swgPrt("ziban:%d\n",ziban_offline_log[i]);
-			
-			if(ziban_offline_log[i]==10){
-				data[0] = 2;
-				data[1] = 1;
-				swgPrt("分区控制器离线%d\n",i);//没这一行会塞住
-				store_history_record(fault_type, i, data);
-				ziban_offline_log[i]++;
-			}
-			else if(ziban_offline_log[i]>201){
-				ziban_offline_log[i]=101;
-			}
-			else{
-				ziban_offline_log[i]++;
-			}
-			continue; // 离线不再处理后续
-		} else {
-			ziban_offline_log[i]=0;
-			if(can_ziban_data[i].alive){
-				can_ziban_data[i].alive--;
-				ziban_alive_num++;
-				}
-			else{
-				ID_Onlinelist_ziban[i]=0;
-			}
-			for(int j=0;j<3;j++){
-				if(can_ziban_data[i].input[j]==1){
-					set_trig(ziban_IN_base+i*3+j);
-					sensor_fire_signal=1;
-					ziban_warning_num=1;
-					continue;
-					}
-					//clr_trig(ziban_IN_base+i*3+j);
-			}
-		}
-	}
+    ziban_alive_num = scan_ziban_alarms();
 	if((can_err&0x01)&&(can1_err_signal==0)){
 		swgPrt("can1总线错误\n");
 		can1_err_signal=1;

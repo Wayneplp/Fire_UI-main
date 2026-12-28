@@ -643,7 +643,7 @@ void send_4G_task1s(void) {  // 修正函数名,避免以数字开头,添加void参数
     getJsonData_PC();  
 	getJsonData_updata();
 	#if 1
-	for(int i=0;i<ziban_ID_num;i++){
+	for(int i=1;i<=ziban_ID_num;i++){
 		if(ID_Onlinelist_ziban[i]){
 			getJsonData_ziban(i);
 		}
@@ -700,7 +700,7 @@ BOOLEAN send_4G_task_ziban(){
 	static int l=0;
     swgBeginTask;
     while(1){
-        for(i=0;i<ziban_ID_num;i++){
+        for(i=1;i<=ziban_ID_num;i++){
 					if(can_ziban_data[i].alive){
 //						swgPrt("******==========ziban%d input0=%d,inputtmp=%d====interval=%d===********\n",
 						i,can_ziban_data[i].input[0],can_ziban_data[i].input_tmp[0],all_default_config.controller_upload_interval );
@@ -733,7 +733,7 @@ BOOLEAN send_4G_task_ziban(){
 	static int l=0;
     swgBeginTask;
     while(1){
-        for(i=0;i<ziban_ID_num;i++){
+        for(i=1;i<=ziban_ID_num;i++){
 					if(can_ziban_data[i].alive){
 						getJsonData_ziban(i);
 						}
@@ -750,7 +750,7 @@ BOOLEAN send_4G_task_ziban_emergency(){
   static uint8_t i=0;
     swgBeginTask;
     while(1){
-        for(i=0;i<ziban_ID_num;i++){
+        for(i=1;i<=ziban_ID_num;i++){
 					if(can_ziban_data[i].alive){
 					if(can_ziban_data[i].relay[0]|can_ziban_data[i].relay[1]|can_ziban_data[i].input[0]|can_ziban_data[i].input[1]|can_ziban_data[i].input[2]){
 						getJsonData_ziban(i);
