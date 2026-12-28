@@ -368,8 +368,6 @@ void KEY_Check(void)
         data[1]=3;
         store_history_record(control_type,0,data);
         swgDelay1s(1);
-        while(dequeue_log()){
-        swgDelay1s(1);};//清空需要打印的记录
 				while(json_dequeue()){
 					swgDelay1s(1);
 				}
@@ -385,7 +383,7 @@ void KEY_Check(void)
         
         // swgCheckAndSaveHistory();//先保存记录再重启
         LED_task_send(0xFFFF);
-        swgDelay1s(2);
+        printer_finish_reset();
         screen_reset_task();
         iap_interface_reset_mcu();
         KEY_ClearFlag(KEY_RESET);

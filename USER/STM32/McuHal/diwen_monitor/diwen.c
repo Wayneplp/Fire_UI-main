@@ -763,7 +763,7 @@ void screen_touch_task(void)
             reset_save_history();
                 LED_task_send(0xFFFF);
                 screen_reset_task();
-                swgDelay1s(2);
+                printer_finish_reset();
                 iap_interface_reset_mcu();
             break;
         case 0x68:  // ±£¥Ê≈‰÷√

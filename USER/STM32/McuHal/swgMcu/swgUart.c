@@ -722,6 +722,49 @@ void UART5_DMA_Config(void)
 }
 
 // UART5 只由前台打印任务使用。DMA 完成前不能复用发送区。
+static uint8_t printer_pending;
+static uint32_t printer_sequence;
+
+uint32_t UART5_PrintSequence(void)
+{
+    return printer_sequence;
+}
+static uint8_t printer_open_line;
+static uint8_t printer_resync;
+static volatile uint32_t printer_tx_errors;
+
+// DMA 停止不等于最后一个停止位已发完。复位时还要等待 UART5 的 TC。
+static uint8_t printer_wait(uint8_t wait_tc)
+{
+    uint16_t start = swg1ms;
+    uint32_t guard = 500000;
+    while (DMA_GetCmdStatus(DMA1_Stream7) != DISABLE) {
+        if (swgNow1ms(start) >= 25 || --guard == 0) {
+            DMA_Cmd(DMA1_Stream7, DISABLE);
+            goto failed;
+        }
+    }
+    if (!printer_resync && (DMA_GetCurrDataCounter(DMA1_Stream7) != 0 ||
+        DMA_GetFlagStatus(DMA1_Stream7, DMA_FLAG_TEIF7) != RESET ||
+        DMA_GetFlagStatus(DMA1_Stream7, DMA_FLAG_DMEIF7) != RESET)) {
+        if (wait_tc) goto failed;
+        ++printer_tx_errors;
+        printer_resync = 1;
+    }
+    if (wait_tc && printer_pending) {
+        while (USART_GetFlagStatus(UART5, USART_FLAG_TC) == RESET) {
+            if (swgNow1ms(start) >= 25 || --guard == 0) goto failed;
+        }
+        printer_pending = 0;
+    }
+    return 1;
+
+failed:
+    ++printer_tx_errors;
+    printer_resync = 1;
+    return 0;
+}
+
 uint8_t UART5_PrintText(const char *text, uint8_t begin_ticket)
 {
 #if PRINTER_USE_ESC_POS
@@ -731,52 +774,41 @@ uint8_t UART5_PrintText(const char *text, uint8_t begin_ticket)
         0x1C, 0x53, 0x00, 0x00  // FS S 中文左右间距为零
     };
 #endif
-    static uint8_t resync;
-    static volatile uint32_t tx_errors;  // 调试时可观察超时或上次传输中断
     uint32_t prefix = 0;
     static uint8_t tx[208];    // 最长 200 字节的文本和 8 字节指令
     uint32_t size;
-    uint16_t start;
-    uint32_t guard = 500000;
 
     if (text == NULL || *text == 0) return 0;
     size = strlen(text);
-    if (size > 200) return 0;
-
-    // 115200 8N1 时 208 字节约需 18.1 ms。定时器停走时也要退出。
-    start = swg1ms;
-    while (DMA_GetCmdStatus(DMA1_Stream7) != DISABLE) {
-        if (swgNow1ms(start) >= 25 || --guard == 0) {
-            DMA_Cmd(DMA1_Stream7, DISABLE);
-            tx_errors++;
-            resync = 1;
-            return 0;
-        }
-    }
-
-    // 中途停止可能留下半个汉字。下一次提交时重新初始化打印模式。
-    if (!resync && (DMA_GetCurrDataCounter(DMA1_Stream7) != 0 ||
-        DMA_GetFlagStatus(DMA1_Stream7, DMA_FLAG_TEIF7) != RESET ||
-        DMA_GetFlagStatus(DMA1_Stream7, DMA_FLAG_DMEIF7) != RESET)) {
-        tx_errors++;
-        resync = 1;
-    }
+    if (size > 200 || !printer_wait(0)) return 0;
     DMA_ClearFlag(DMA1_Stream7, DMA_FLAG_TCIF7 | DMA_FLAG_HTIF7 |
                   DMA_FLAG_TEIF7 | DMA_FLAG_DMEIF7 | DMA_FLAG_FEIF7);
 #if PRINTER_USE_ESC_POS
-    if (begin_ticket || resync) {
+    if (begin_ticket || printer_resync) {
         prefix = sizeof(setup);
         memcpy(tx, setup, prefix);
     }
 #else
     (void)begin_ticket;
 #endif
-    resync = 0;
+    printer_resync = 0;
     memcpy(tx + prefix, text, size);
     DMA1_Stream7->M0AR = (uint32_t)tx;
     DMA1_Stream7->NDTR = prefix + size;
+    USART_ClearFlag(UART5, USART_FLAG_TC);
+    ++printer_sequence;
+    printer_pending = 1;
+    printer_open_line = text[size - 1] != '\n';
     DMA_Cmd(DMA1_Stream7, ENABLE);
     return 1;
+}
+
+// 自检编号和换行可能分两次提交。复位只收尾当前行，不启动下一段自检。
+uint8_t UART5_FinishPrint(void)
+{
+    if (!printer_wait(1)) return 0;
+    if (!printer_open_line) return 1;
+    return UART5_PrintText("\n", 0) && printer_wait(1);
 }
 
 // UART5 DMA传输完成检查函数

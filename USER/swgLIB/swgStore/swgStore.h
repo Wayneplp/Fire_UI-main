@@ -233,6 +233,7 @@ void swgSaveHistoryToFlash(void);
 
 //打印历史记录
 int dequeue_log(void);
+void printer_finish_reset(void);
 
 /**
  * @brief 历史记录浏览相关函数声明

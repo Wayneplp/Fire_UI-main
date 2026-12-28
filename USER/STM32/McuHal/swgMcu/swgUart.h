@@ -96,6 +96,8 @@ uint8_t UART4_DMA_TX_Completed(void);
 #endif
 uint8_t UART5_PrintText(const char *text, uint8_t begin_ticket);
 uint8_t UART5_DMA_TX_Completed(void);
+uint8_t UART5_FinishPrint(void);
+uint32_t UART5_PrintSequence(void);
 
 // UART6 DMA´«Êäº¯Êý 
 void UART6_DMA_Send(uint8_t* buffer, uint32_t size);

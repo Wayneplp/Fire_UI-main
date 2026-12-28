@@ -30,6 +30,8 @@ static unsigned busy, stuck, ticks, mask, errors;
 #define __disable_irq() (mask = 1)
 #define __set_PRIMASK(value) (mask = (value))
 #define RESET 0
+#define USART_ClearFlag(port, flag) ((void)0)
+#define USART_GetFlagStatus(port, flag) (!busy)
 #define DMA_GetCurrDataCounter(ptr) ((ptr)->NDTR)
 #define DMA_GetFlagStatus(ptr, flag) (errors & (flag))
 #define DMA_ClearFlag(ptr, flags) do { assert(!busy && (flags) == 31); errors = 0; } while(0)
@@ -156,7 +158,7 @@ def firmware():
         STUBS,
         section(store+'.h', '#define HISTORY_DATA_LEN', 'typedef struct {'),
         section(store+'.h', '\n#define warning_type', '\n\n'),
-        section(uart, 'uint8_t UART5_PrintText(', 'uint8_t UART5_DMA_TX_Completed(')
+        section(uart, 'static uint8_t printer_pending;', 'uint8_t UART5_DMA_TX_Completed(')
             .replace('(uint32_t)tx', '(uintptr_t)tx'),
         section('swgLIB/swgTime/swgTime.c', 'void print_current_time(', 'void print_current_time_1('),
         section('STM32/Main/LED_KEY_BOARD/led_key.c', 'static void DMA_print_unit(', '#endif'),

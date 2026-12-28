@@ -271,7 +271,9 @@ uint8_t ReadFlashByte(uint32_t address) {
 
 //================================================
 #define LOG_QUEUE_SIZE 300
-static history_unit print_log_queue[LOG_QUEUE_SIZE];
+// 普通记录的上限不变。满队列时为本次复位记录留一格。
+#define PRINT_SLOTS (LOG_QUEUE_SIZE + 1)
+static history_unit print_log_queue[PRINT_SLOTS];
 static uint16_t log_write_index;
 static uint16_t log_read_index;
 static volatile uint16_t log_count;
@@ -280,9 +282,11 @@ static volatile uint16_t log_count;
 void enqueue_log(history_unit* record) {
     uint32_t mask = __get_PRIMASK();
     __disable_irq();
-    if (log_count < LOG_QUEUE_SIZE) {
+    if (log_count < LOG_QUEUE_SIZE ||
+        (log_count == LOG_QUEUE_SIZE && record->source == control_type &&
+         record->ID == 0 && record->data[0] == 1 && record->data[1] == 3)) {
         print_log_queue[log_write_index] = *record;
-        log_write_index = (log_write_index + 1) % LOG_QUEUE_SIZE;
+        log_write_index = (log_write_index + 1) % PRINT_SLOTS;
         log_count++;
     }
     __set_PRIMASK(mask);
@@ -490,9 +494,11 @@ void parse_history_to_string(history_unit* record, char* output_str, int max_len
 }
 
 // 只有前台出队。发送区由 UART5 持有，格式化和等待 DMA 时不关中断。
-int dequeue_log(void) {
+static uint8_t begin_ticket = 1;
+static uint32_t last_log_sequence;
+static history_unit last_sent_log;
+static int print_next_log(uint8_t resetting) {
     static char gbk_buffer_print[200];
-    static uint8_t begin_ticket = 1;
 
     if (log_count > 0) {
         uint32_t mask;
@@ -500,12 +506,18 @@ int dequeue_log(void) {
                                 gbk_buffer_print, sizeof(gbk_buffer_print));
         if (gbk_buffer_print[0]) {
             if (!UART5_PrintText(gbk_buffer_print, begin_ticket)) return 0;
+            if (resetting) {
+                if (!UART5_FinishPrint()) return 0;
+            } else {
+                last_log_sequence = UART5_PrintSequence();
+                last_sent_log = print_log_queue[log_read_index];
+            }
             begin_ticket = 0;
         }
 
         mask = __get_PRIMASK();
         __disable_irq();
-        log_read_index = (log_read_index + 1) % LOG_QUEUE_SIZE;
+        log_read_index = (log_read_index + 1) % PRINT_SLOTS;
         log_count--;
         __set_PRIMASK(mask);
         return 1;
@@ -513,9 +525,137 @@ int dequeue_log(void) {
     if (!begin_ticket && UART5_PrintText("\n\n", 0)) begin_ticket = 1;
     return 0;
 }
+int dequeue_log(void)
+{
+    return print_next_log(0);
+}
+
 //历史记录打印
 void print_history(history_unit* record) {    
     enqueue_log(record);
+}
+
+// 只使用本次复位已经擦写过的历史扇区。原历史数据的地址和布局保持不变。
+// 续打区按字存储：格式标记、已领取标记、数量、CRC32、按出队顺序排列的记录。
+#define PRINT_RESUME_ADDR (HISTORY_FLASH_ADDR + 4u + sizeof(log_history))
+#define PRINT_RESUME_MAGIC 0x50525401u
+#define PRINT_HEADER_WORDS 4u
+#define PRINT_RECORD_WORDS (sizeof(history_unit) / sizeof(uint32_t))
+typedef char print_region_fits[
+    (sizeof(history_unit) == 8 && sizeof(log_history) % 4 == 0 &&
+     4u + sizeof(log_history) + PRINT_HEADER_WORDS * 4u + sizeof(print_log_queue)
+     <= ADDR_FLASH_SECTOR_11 - ADDR_FLASH_SECTOR_10) ? 1 : -1];
+static volatile uint32_t reset_print_errors;
+
+static uint32_t print_crc_word(uint32_t crc, uint32_t word)
+{
+    crc ^= word;
+    for (unsigned i = 0; i < 32; ++i) {
+        crc = (crc >> 1) ^ ((crc & 1u) ? 0xEDB88320u : 0u);
+    }
+    return crc;
+}
+
+static uint8_t print_store_word(unsigned index, uint32_t value)
+{
+    uintptr_t addr = PRINT_RESUME_ADDR + index * sizeof(uint32_t);
+    if (*(volatile uint32_t *)addr != 0xFFFFFFFFu) return 0;
+    return FLASH_ProgramWord(addr, value) == FLASH_COMPLETE &&
+           *(volatile uint32_t *)addr == value;
+}
+
+static uint8_t save_print_queue(void)
+{
+    const volatile uint32_t *p = (const volatile uint32_t *)PRINT_RESUME_ADDR;
+    unsigned count = log_count;
+    unsigned at = PRINT_HEADER_WORDS;
+    uint32_t crc = print_crc_word(0xFFFFFFFFu, count);
+    if (!count) return 1;
+    if (count > PRINT_SLOTS || p[0] != 0xFFFFFFFFu || p[1] != 0xFFFFFFFFu ||
+        *(volatile uint32_t *)HISTORY_FLASH_ADDR != 0x55AA55AAu) return 0;
+
+    FLASH_Unlock();
+    for (unsigned i = 0; i < count; ++i) {
+        uint32_t words[PRINT_RECORD_WORDS];
+        memcpy(words, &print_log_queue[(log_read_index + i) % PRINT_SLOTS], sizeof(words));
+        for (unsigned j = 0; j < PRINT_RECORD_WORDS; ++j) {
+            crc = print_crc_word(crc, words[j]);
+            if (!print_store_word(at++, words[j])) goto failed;
+        }
+    }
+    // 最后提交标记，断电或写入失败不会把半张队列识别成有效记录。
+    if (!print_store_word(2, count) || !print_store_word(3, ~crc) ||
+        !print_store_word(0, PRINT_RESUME_MAGIC)) goto failed;
+    FLASH_Lock();
+    return 1;
+failed:
+    FLASH_Lock();
+    return 0;
+}
+
+static void restore_print_queue(void)
+{
+    const volatile uint32_t *p = (const volatile uint32_t *)PRINT_RESUME_ADDR;
+    if (p[0] != PRINT_RESUME_MAGIC || p[1] != 0xFFFFFFFFu) return;
+    unsigned count = p[2];
+    if (!count || count > PRINT_SLOTS || log_count) return;
+    uint32_t crc = print_crc_word(0xFFFFFFFFu, count);
+    for (unsigned i = 0; i < count * PRINT_RECORD_WORDS; ++i) {
+        crc = print_crc_word(crc, p[PRINT_HEADER_WORDS + i]);
+    }
+    if (~crc != p[3]) {
+        ++reset_print_errors;
+        return;
+    }
+
+    // 仅在启动时恢复至原打印队列。先领取，避免下次启动重复打印。
+    FLASH_Unlock();
+    uint8_t claimed = print_store_word(1, 0);
+    FLASH_Lock();
+    if (!claimed) {
+        ++reset_print_errors;
+        return;
+    }
+    memcpy(print_log_queue, (const void *)(PRINT_RESUME_ADDR + PRINT_HEADER_WORDS * 4u),
+           count * sizeof(history_unit));
+    log_read_index = 0;
+    log_write_index = count % PRINT_SLOTS;
+    log_count = count;
+    begin_ticket = 1;
+}
+
+// 面板和屏幕共用复位原有的 2 秒窗口，维持 100 ms 一条的正常打印节奏。
+// 不等待打印机应答。串口异常时停止追加，剩余记录重启后续打。
+void printer_finish_reset(void)
+{
+    uint8_t ready = 1;
+    for (unsigned slot = 0; slot < 20; ++slot) {
+        uint16_t start = swg1ms;
+        if (slot == 0 && !UART5_FinishPrint()) {
+            ready = 0;
+            // 正常打印在 DMA 提交时就已出队。只找回仍在途的那条日志，
+            // 自检或其他后续发送失败时不能重打先前已完成的日志。
+            if (!begin_ticket && last_log_sequence == UART5_PrintSequence()) {
+                uint32_t mask = __get_PRIMASK();
+                __disable_irq();
+                if (log_count < PRINT_SLOTS) {
+                    log_read_index = (log_read_index + PRINT_SLOTS - 1) % PRINT_SLOTS;
+                    print_log_queue[log_read_index] = last_sent_log;
+                    ++log_count;
+                }
+                __set_PRIMASK(mask);
+            }
+        }
+        if (ready && log_count) ready = print_next_log(1);
+        if (ready && !log_count && !begin_ticket) {
+            ready = UART5_PrintText("\n\n", 0) && UART5_FinishPrint();
+            if (ready) begin_ticket = 1;
+        }
+        uint16_t elapsed = swgNow1ms(start);
+        if (elapsed < 100) swgDelay1ms(100 - elapsed);
+    }
+    if (!ready) ++reset_print_errors;
+    if (!save_print_queue()) ++reset_print_errors;
 }
 
 log_history Log_history;
@@ -788,6 +928,7 @@ void swgInitLogHistory(void)
 		swgPrt("\ncheck_value%x\n",check_value);
     if(check_value == 0x55AA55AA) {
         memcpy(&Log_history, (void*)(HISTORY_FLASH_ADDR + 4), sizeof(log_history));
+        restore_print_queue();
         swgPrt("\n\n历史记录已读取\n");
     } else {
         // 首次使用，初始化结构体
